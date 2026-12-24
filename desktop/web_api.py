@@ -263,6 +263,32 @@ class WebApi:
 
     def _render_account_event(self, event: dict[str, Any]) -> None:
         event_name = event.get("event")
+        if event_name == "account_identity_checked":
+            # Accept only the explicit login worker for the selected profile.
+            if self.controller.state.current_run_mode != "login" or event.get("service") != self.settings.get("service"):
+                return
+            account = next((a for a in self._accounts() if a["id"] == event.get("account_id")), None)
+            if account is None or account["id"] != self.settings.get(self._active_key) or account["profile_dir"] != event.get("profile_dir"):
+                return
+            from profile_identity import EMAIL
+            from datetime import datetime, timezone
+            email = event.get("email")
+            workspace = event.get("workspace", "") if event.get("service") == "chatgpt" else ""
+            if not isinstance(email, str) or not isinstance(workspace, str):
+                return
+            if email and (len(email) > 254 or not EMAIL.fullmatch(email)):
+                return
+            account.update(verified_email=email,
+                           verified_workspace=workspace[:120],
+                           verified_at=datetime.now(timezone.utc).isoformat(),
+                           verified_profile_dir=account["profile_dir"])
+            try:
+                write_settings(self.settings_path, self.settings)
+            except OSError:
+                self._append_log("Khong luu duoc ket qua xac minh tai khoan.\\n")
+                return
+            self._push_event("account_identity_updated", {"service": event["service"], "accounts": self._accounts()})
+            return
         if event_name in {"account_quota_exhausted", "account_image_created"} and event.get("account_id"):
             self._get_last_attempted_account()
             self._last_attempted_account = {

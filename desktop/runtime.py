@@ -145,7 +145,13 @@ def _account_list(settings, key):
             folded = name.casefold()
             if not account_id or not profile_dir or account_id in seen_ids or folded in seen_names:
                 continue
-            accounts.append({"id": account_id, "name": name, "profile_dir": profile_dir})
+            account = {"id": account_id, "name": name, "profile_dir": profile_dir}
+            # Identity is last verified only for the same profile path.
+            if raw.get("verified_profile_dir") == profile_dir:
+                for field in ("verified_email", "verified_workspace", "verified_at", "verified_profile_dir"):
+                    if isinstance(raw.get(field), str) and len(raw[field]) <= 32768:
+                        account[field] = raw[field]
+            accounts.append(account)
             seen_ids.add(account_id)
             seen_names.add(folded)
 
@@ -251,6 +257,11 @@ def apply_form_settings(current: dict[str, Any], payload: Any, data_dir: Path) -
             active["profile_dir"] = profile
             updated["gemini_profile_dir"] = profile
         updated["profile_dir"] = updated["gemini_profile_dir"]
+    for key in ("gemini_accounts", "chatgpt_accounts"):
+        for account in updated.get(key, []):
+            if account.get("verified_profile_dir") != account.get("profile_dir"):
+                for field in ("verified_email", "verified_workspace", "verified_at", "verified_profile_dir"):
+                    account.pop(field, None)
     validate_profiles(updated)
     return updated
 

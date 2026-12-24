@@ -872,6 +872,7 @@ progress::-webkit-progress-value {
 }
 
 .accounts-card {
+  container-type: inline-size;
   grid-column: 2;
   grid-row: 1;
   align-self: start;
@@ -879,8 +880,46 @@ progress::-webkit-progress-value {
 
 .account-fields {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 0.82fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.28fr) minmax(90px, .62fr);
   gap: var(--spacing-2);
+  align-items: start;
+}
+
+.account-picker { position: relative; }
+.account-picker input { padding: 0 29px 0 9px; }
+.account-picker select {
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: 28px;
+  padding: 0;
+  border-color: transparent;
+  background-color: transparent;
+  box-shadow: none;
+  cursor: pointer;
+  text-indent: -999px;
+}
+.account-picker option { text-indent: 0; }
+.account-fields output {
+  display: flex;
+  align-items: center;
+  min-height: 40px;
+  padding: 6px 9px;
+  background: var(--bg-field);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.account-identity-status:empty { display: none; }
+
+@container (max-width: 399px) {
+  .account-fields { grid-template-columns: minmax(0, 1fr) 104px; }
+  .account-select-field { grid-column: 1 / -1; }
+  .account-actions button { padding-inline: 7px; }
+}
+@container (max-width: 298px) {
+  .account-fields { grid-template-columns: minmax(0, 1fr); }
 }
 
 .account-actions {
@@ -1618,3 +1657,5 @@ html:has(.is-running) { scroll-padding-top: calc(var(--workspace-scroll-offset, 
     height: calc(100vh - var(--workspace-scroll-offset, 38px) - 68px);
   }
 }
+
+.account-identity-status { font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; margin: 6px 0; }

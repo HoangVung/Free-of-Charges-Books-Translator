@@ -663,7 +663,10 @@ def login_only():
             check_stop_requested()
             page = context.pages[0] if context.pages else context.new_page()
             # Keep this browser visible: the user needs it to complete sign-in.
-            login_if_needed(page)
+            from profile_identity import inspect_login
+            if not inspect_login(page, SERVICE, wait_for_continue, wait_signed_in_session,
+                                  emit_account_event, CFG.get("active_" + SERVICE + "_account_id", ""), PROFILE_DIR):
+                return 1
             print(f"✅ Phiên {SERVICE.upper()} đã sẵn sàng.")
         finally:
             if context is not None:

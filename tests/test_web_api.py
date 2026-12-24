@@ -132,6 +132,60 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual((env["SERVICE"], env["RUN_MODE"]), ("gemini", "login"))
         self.assertEqual(env["PROFILE_DIR"], self.api.settings["gemini_profile_dir"])
 
+    def test_login_event_framing_and_persistence(self):
+        prompt = "Cho xac nhan kiem tra tai khoan... "
+        marker = "__ACCOUNT_EVENT__="
+        self.api.controller.state.current_run_mode = "login"
+        for service in ("gemini", "chatgpt"):
+            self.api.settings["service"] = service
+            account = self.api._accounts()[0]
+            event = dict(event="account_identity_checked", service=service,
+                         account_id=account["id"], profile_dir=account["profile_dir"],
+                         email="test@example.com", workspace="Business" if service == "chatgpt" else "")
+            def feed(line):
+                self.api.controller.handle_worker_output(line + "\n")
+                self.api._dispatch_once()
+            joined = prompt + marker
+            for bad in ("other " + joined + json.dumps(event), joined + "{",
+                        joined + json.dumps(event) + " extra", joined + "[]",
+                        joined + json.dumps(dict(event, account_id="different")),
+                        joined + json.dumps(dict(event, service="other")),
+                        joined + json.dumps(dict(event, profile_dir="other")),
+                        joined + json.dumps(dict(event, email=["fake@example.com"])),
+                        joined + json.dumps(dict(event, event="account_switched"))):
+                feed(bad)
+                self.assertNotIn("verified_email", self.api._accounts()[0])
+            for prefix, email in ((joined, "first@example.com"), (marker, "second@example.com")):
+                feed(prefix + json.dumps(dict(event, email=email), sort_keys=True))
+                saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
+                reloaded = load_settings(self.settings_path, make_default_settings(self.data_dir))
+                row = saved[service + "_accounts"][0]
+                self.assertEqual(reloaded[service + "_accounts"][0]["verified_email"], email)
+                self.assertEqual((row["verified_email"], row["verified_workspace"],
+                                  row["verified_profile_dir"]), (email, event["workspace"], account["profile_dir"]))
+                update = [m for m in self.api.sent_events if m["type"] == "account_identity_updated"][-1]
+                self.assertEqual(update["payload"]["accounts"][0]["verified_email"], email)
+                self.assertEqual(update["payload"]["service"], service)
+
+    def test_identity_event_only_for_current_login_and_profile(self):
+        self.api.settings["service"] = "gemini"
+        account = self.api._accounts()[0]
+        event = {"event":"account_identity_checked", "service":"gemini",
+                 "account_id":account["id"], "profile_dir":account["profile_dir"],
+                 "email":"verified@example.com", "workspace":"ignored"}
+        self.api._render_account_event(event)
+        self.assertNotIn("verified_email", self.api._accounts()[0])
+        self.api.controller.state.current_run_mode = "login"
+        self.api._render_account_event({**event, "profile_dir":"other"})
+        self.assertNotIn("verified_email", self.api._accounts()[0])
+        self.api._render_account_event(event)
+        self.assertEqual(self.api._accounts()[0]["verified_email"],"verified@example.com")
+        self.assertEqual(self.api._accounts()[0]["verified_workspace"],"")
+        saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["gemini_accounts"][0]["verified_email"],"verified@example.com")
+        self.api._render_account_event({**event,"email":""})
+        self.assertEqual(self.api._accounts()[0]["verified_email"],"")
+
     def test_get_initial_state_is_single_complete_envelope(self):
         response = self.api.get_initial_state()
         self.assertTrue(response["ok"])

@@ -237,7 +237,7 @@ class LoginFlowTests(unittest.TestCase):
                          patch.object(worker, "check_stop_requested"), \
                          patch.object(worker, "print"), \
                          patch.object(worker, "launch_persistent_context", return_value=context) as launch, \
-                         patch.object(worker, "login_if_needed", side_effect=worker.WorkerStopRequested() if stop else None):
+                         patch("profile_identity.inspect_login", side_effect=worker.WorkerStopRequested() if stop else None, return_value=True):
                         if stop:
                             with self.assertRaises(worker.WorkerStopRequested):
                                 worker.login_only()

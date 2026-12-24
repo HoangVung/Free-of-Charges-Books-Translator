@@ -66,7 +66,7 @@ class WebFrontendTests(unittest.TestCase):
                 "gemini_profile_dir": "D:/gemini",
                 "chatgpt_accounts": [
                     {"id": "default", "name": "ChatGPT 1", "profile_dir": "D:/profile"},
-                    {"id": "business", "name": "Business", "profile_dir": "D:/business"},
+                    {"id": "business", "name": "Business", "profile_dir": "D:/business", "verified_email":"sample@example.com", "verified_workspace":"Example Business", "verified_profile_dir":"D:/business", "verified_at":"2026-12-24T01:00:00Z"},
                 ],
                 "active_chatgpt_account_id": "business",
                 "auto_account_fallback_enabled": True,
@@ -127,6 +127,19 @@ class WebFrontendTests(unittest.TestCase):
         self.assertEqual(page.locator("#log").text_content(), "initial log\n")
         self.assertEqual(page.locator("#account-select option").count(), 2)
         self.assertEqual(page.locator("#account-select").input_value(), "business")
+        self.assertIn("sample@example.com", page.locator("#account-select option[value=business]").text_content())
+        self.assertIn("Example Business", page.locator("#account-identity-status").text_content())
+        self.assertEqual(page.locator(".account-fields .field > :first-child").all_text_contents(),
+                         ["Tên gợi nhớ", "Địa chỉ email", "Loại tài khoản"])
+        self.assertEqual(page.locator("#account-name").input_value(), "Business")
+        self.assertEqual(page.locator("#account-email").text_content(), "sample@example.com")
+        self.assertEqual(page.locator("#account-type").text_content(), "ChatGPT")
+        page.locator("#service").select_option("gemini")
+        self.assertEqual(page.locator("#account-type").text_content(), "Gemini")
+        self.assertEqual(page.locator("#account-email").text_content(), "Chưa xác minh")
+        self.assertNotIn("Example Business", page.locator("#account-identity-status").text_content())
+        page.locator("#service").select_option("chatgpt")
+        self.assertEqual(page.locator("#account-email").text_content(), "sample@example.com")
         self.assertEqual(page.locator("#tab-book-1 .workflow-account").text_content(), "Tài khoản hiện tại: Business")
         self.assertTrue(page.locator("#tab-book-1").is_visible())
         self.assertEqual(page.locator("#source-folder").get_attribute("title"), initial["settings"]["image_folder"])
@@ -137,6 +150,9 @@ class WebFrontendTests(unittest.TestCase):
         self.assertEqual(zoom.get_attribute("title"), WEB_TEXT["vi"]["window_restore"])
         page.locator("#language").select_option("en")
         page.wait_for_function("document.documentElement.lang === 'en'")
+        self.assertIn("Workspace: Example Business", page.locator("#account-identity-status").text_content())
+        self.assertEqual(page.locator(".account-fields .field > :first-child").all_text_contents(),
+                         ["Nickname", "Email address", "Account type"])
         self.assertEqual(zoom.get_attribute("title"), "Restore window")
         self.assertEqual(zoom.get_attribute("aria-label"), "Restore window")
         self.assertEqual(page.locator('[data-action="close-window"]').get_attribute("title"), "Close window")
@@ -252,6 +268,17 @@ class WebFrontendTests(unittest.TestCase):
         if screenshot_dir:
             page.set_viewport_size({"width": 1180, "height": 920})
             page.screenshot(path=Path(screenshot_dir) / "phase4a-light.png", full_page=True)
+        page.locator("#service").select_option("gemini")
+        page.evaluate("""() => {
+          const s = sessions.get("book-1");
+          s.settings.active_gemini_account_id = "g";
+          window.batchTranslatorReceive({type:"account_identity_updated", sequence:s.sequence+1,
+            payload:{service:"gemini",accounts:[{id:"g",name:"Label",profile_dir:"D:/gemini",
+              verified_profile_dir:"D:/gemini", verified_workspace:"", verified_email:"gemini@example.com"}]}});
+        }""")
+        self.assertEqual(page.locator("#account-email").text_content(), "gemini@example.com")
+        self.assertEqual(page.locator("#account-type").text_content(), "Gemini")
+        self.assertNotIn("Workspace", page.locator("#account-identity-status").text_content())
         page.close()
 
     def test_realtime_log_arriving_during_initial_snapshot_is_not_overwritten(self):

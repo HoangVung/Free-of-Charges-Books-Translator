@@ -308,13 +308,34 @@ function renderAccounts() {
   accounts.forEach((account) => {
     const option = document.createElement("option");
     option.value = account.id;
-    option.textContent = account.name;
+    const verified = !!account.profile_dir && account.verified_profile_dir === account.profile_dir;
+    const email = verified && account.verified_email;
+    const workspace = verified && account.verified_workspace;
+    const lastChecked = settings.language === "vi" ? "lần kiểm tra cuối" : "last checked";
+    option.textContent = [account.name, email, settings.service === "chatgpt" && workspace].filter(Boolean).join(" · ");
+    if (verified && account.verified_at) option.title = lastChecked + ": " + new Date(account.verified_at).toLocaleString();
     option.selected = account.id === settings[`active_${settings.service}_account_id`];
     select.append(option);
   });
   const active = accounts.find((item) => item.id === select.value);
   $("#account-name").value = active?.name || "";
+  renderIdentity(active, settings.service);
   $("#account-count").textContent = String(accounts.length);
+}
+
+function renderIdentity(active, service) {
+  const valid = !!active?.profile_dir && active.verified_profile_dir === active.profile_dir;
+  const vi = state.language === "vi";
+  const unknown = vi ? "Chưa xác minh" : "Not verified";
+  const email = valid && active?.verified_email;
+  const workspace = valid && active?.verified_workspace;
+  const checked = valid && active?.verified_at ? new Date(active.verified_at).toLocaleString() : "";
+  $("#account-email").textContent = email || unknown;
+  $("#account-type").textContent = service === "gemini" ? "Gemini" : "ChatGPT";
+  $("#account-identity-status").textContent = [
+    service === "chatgpt" && (vi ? "Không gian làm việc: " : "Workspace: ") + (workspace || unknown),
+    checked && (vi ? "Kiểm tra lần cuối: " : "Last checked: ") + checked
+  ].filter(Boolean).join(" · ");
 }
 
 function formPayload() {
@@ -459,6 +480,10 @@ window.batchTranslatorReceive = (message) => {
       id: payload.event.account_id, name: payload.event.account_name || "ChatGPT",
     };
   }
+  if (message.type === "account_identity_updated") {
+    target.settings[`${payload.service}_accounts`] = payload.accounts;
+    if (target === state) renderAccounts();
+  }
   if (message.type === "account_event" && payload.event?.event === "account_switched") {
     target.settings[`active_${target.settings.service}_account_id`] = payload.event.account_id;
     const account = target.settings[`${target.settings.service}_accounts`].find((item) => item.id === payload.event.account_id);
@@ -601,6 +626,8 @@ function bind() {
     const version = ++preferenceVersions.language;
     state.language = event.target.value;
     renderText();
+    const service = $("#service").value;
+    renderIdentity(state.settings[`${service}_accounts`]?.find(item => item.id === $("#account-select").value), service);
     try {
       const language = event.target.value;
       await api("set_language", language);
