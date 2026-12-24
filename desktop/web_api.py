@@ -278,6 +278,7 @@ class WebApi:
                 return
             if email and (len(email) > 254 or not EMAIL.fullmatch(email)):
                 return
+            previous = account.copy()
             account.update(verified_email=email,
                            verified_workspace=workspace[:120],
                            verified_at=datetime.now(timezone.utc).isoformat(),
@@ -285,6 +286,8 @@ class WebApi:
             try:
                 write_settings(self.settings_path, self.settings)
             except OSError:
+                account.clear()
+                account.update(previous)
                 self._append_log("Khong luu duoc ket qua xac minh tai khoan.\\n")
                 return
             self._push_event("account_identity_updated", {"service": event["service"], "accounts": self._accounts()})
