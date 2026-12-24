@@ -167,6 +167,28 @@ class WebApiTests(unittest.TestCase):
                 self.assertEqual(update["payload"]["accounts"][0]["verified_email"], email)
                 self.assertEqual(update["payload"]["service"], service)
 
+    def test_failed_identity_save_keeps_last_persisted_profile(self):
+        self.api.controller.state.current_run_mode = "login"
+        for service in ("gemini", "chatgpt"):
+            with self.subTest(service=service):
+                self.api.settings["service"] = service
+                account = self.api._accounts()[0]
+                event = dict(event="account_identity_checked", service=service,
+                             account_id=account["id"], profile_dir=account["profile_dir"],
+                             email="saved@example.com",
+                             workspace="Business" if service == "chatgpt" else "")
+                self.api._render_account_event(event)
+                before = self.api._accounts()[0].copy()
+                self.assertEqual(before["verified_email"], "saved@example.com")
+                persisted = self.settings_path.read_bytes()
+                seq = self.api.sequence
+                with patch("desktop.web_api.write_settings", side_effect=OSError("disk full")):
+                    self.api._render_account_event(dict(event, email="unsaved@example.com"))
+                self.assertEqual(self.api._accounts()[0], before)
+                self.assertEqual(self.settings_path.read_bytes(), persisted)
+                self.assertFalse(any(e["type"] == "account_identity_updated"
+                                     for e in self.api.sent_events if e["sequence"] > seq))
+
     def test_identity_event_only_for_current_login_and_profile(self):
         self.api.settings["service"] = "gemini"
         account = self.api._accounts()[0]
