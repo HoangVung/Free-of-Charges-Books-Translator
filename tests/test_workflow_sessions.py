@@ -73,6 +73,16 @@ class WorkflowTests(unittest.TestCase):
         protected = {}
         for key in ('book-1','book-2'):
             api=self.manager.sessions[key]
+            # The initial scan publishes its own event independently of books
+            # 3/4. Wait for it (and any coalesced refresh) before taking the
+            # snapshot, without holding the lock needed to deliver the event.
+            while True:
+                with api._dispatch_lock:
+                    scan = api._folder_progress_thread
+                if scan is None:
+                    break
+                scan.join(timeout=2)
+                self.assertFalse(scan.is_alive(), f"{key} folder scan did not finish")
             protected[key]=(api.controller.process, deepcopy(api.controller.state),
                             deepcopy(api.settings), api.settings_path.read_bytes(), list(api.sent_events))
         for key in ('book-3','book-4'):
