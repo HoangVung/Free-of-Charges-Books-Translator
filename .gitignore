@@ -27,6 +27,7 @@ app_settings.json
 /quota_limits.json
 run_configs/
 workflows/
+!/.github/workflows/
 output/
 
 # Local release binaries are too large for normal GitHub repository objects.
@@ -43,3 +44,10 @@ venv/
 ms-playwright/
 .env
 .codex-remote-attachments/
+
+# Local environment overrides
+.env.local
+.env.*.local
+.env.production
+.env.staging
+.env.development
