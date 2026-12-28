@@ -24,7 +24,7 @@ class SingleSubmitTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(RuntimeError, "tránh gửi trùng"):
                         standard.send_prompt(page, standard.PROMPT_CHEP_LAI)
-                check_attachment.assert_called_once_with(page)
+                check_attachment.assert_called_once_with(page, standard.DOWNLOAD_FOLDER)
                 click.assert_called_once_with(page)
 
     def test_response_timeout_stops_at_current_step(self):
@@ -32,7 +32,7 @@ class SingleSubmitTests(unittest.TestCase):
             for results in ([False], [True, False]):
                 page, send, wait = Mock(), Mock(), Mock(side_effect=results)
                 with self.subTest(worker=worker.__name__, results=results), patch.multiple(
-                    worker, get_assistant_response_signature=Mock(return_value={"count": 1}),
+                    worker, SERVICE="chatgpt", get_assistant_response_signature=Mock(return_value={"count": 1}),
                     send_prompt=send, wait_response_after_send=wait, sleep=Mock(),
                 ):
                     if worker is standard and results == [False]:
