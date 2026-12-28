@@ -66,7 +66,7 @@ class WebFrontendTests(unittest.TestCase):
                 "gemini_profile_dir": "D:/gemini",
                 "chatgpt_accounts": [
                     {"id": "default", "name": "ChatGPT 1", "profile_dir": "D:/profile"},
-                    {"id": "business", "name": "Business", "profile_dir": "D:/business"},
+                    {"id": "business", "name": "Business", "profile_dir": "D:/business", "verified_email":"sample@example.com", "verified_workspace":"Example Business", "verified_profile_dir":"D:/business", "verified_at":"2026-12-24T01:00:00Z"},
                 ],
                 "active_chatgpt_account_id": "business",
                 "auto_account_fallback_enabled": True,
@@ -126,7 +126,32 @@ class WebFrontendTests(unittest.TestCase):
         self.assertEqual(page.locator("#backend").text_content(), "fake-webview2")
         self.assertEqual(page.locator("#log").text_content(), "initial log\n")
         self.assertEqual(page.locator("#account-select option").count(), 2)
+        self.assertEqual(page.locator("#browser-channel").count(), 0)
+        self.assertIn("Playwright", page.locator("#browser-fixed").text_content())
         self.assertEqual(page.locator("#account-select").input_value(), "business")
+        self.assertIn("sample@example.com", page.locator("#account-select option[value=business]").text_content())
+        self.assertIn("Example Business", page.locator("#account-identity-status").text_content())
+        self.assertEqual(page.locator(".account-fields .field > :first-child").all_text_contents(),
+                         ["Tên gợi nhớ", "Địa chỉ email", "Loại tài khoản"])
+        self.assertEqual(page.locator("#account-name").input_value(), "Business")
+        self.assertEqual(page.locator("#account-email").text_content(), "sample@example.com")
+        self.assertEqual(page.locator("#account-type").text_content(), "ChatGPT")
+        picker = page.locator("#expected-workspace")
+        self.assertTrue(picker.is_visible())
+        self.assertEqual(picker.input_value(), "")
+        picker.select_option("Personal")
+        self.assertEqual(page.evaluate("formPayload().expected_workspace"), "Personal")
+        self.assertEqual(page.evaluate("formPayload().workspace_account_id"), "business")
+        self.assertIn("Example Business", page.locator("#account-identity-status").text_content())
+        picker.select_option("")
+        page.locator("#service").select_option("gemini")
+        self.assertFalse(picker.is_visible())
+        self.assertNotIn("expected_workspace", page.evaluate("formPayload()"))
+        self.assertEqual(page.locator("#account-type").text_content(), "Gemini")
+        self.assertEqual(page.locator("#account-email").text_content(), "Chưa xác minh")
+        self.assertNotIn("Example Business", page.locator("#account-identity-status").text_content())
+        page.locator("#service").select_option("chatgpt")
+        self.assertEqual(page.locator("#account-email").text_content(), "sample@example.com")
         self.assertEqual(page.locator("#tab-book-1 .workflow-account").text_content(), "Tài khoản hiện tại: Business")
         self.assertTrue(page.locator("#tab-book-1").is_visible())
         self.assertEqual(page.locator("#source-folder").get_attribute("title"), initial["settings"]["image_folder"])
@@ -137,6 +162,9 @@ class WebFrontendTests(unittest.TestCase):
         self.assertEqual(zoom.get_attribute("title"), WEB_TEXT["vi"]["window_restore"])
         page.locator("#language").select_option("en")
         page.wait_for_function("document.documentElement.lang === 'en'")
+        self.assertIn("Workspace: Example Business", page.locator("#account-identity-status").text_content())
+        self.assertEqual(page.locator(".account-fields .field > :first-child").all_text_contents(),
+                         ["Nickname", "Email address", "Account type"])
         self.assertEqual(zoom.get_attribute("title"), "Restore window")
         self.assertEqual(zoom.get_attribute("aria-label"), "Restore window")
         self.assertEqual(page.locator('[data-action="close-window"]').get_attribute("title"), "Close window")
@@ -257,6 +285,65 @@ class WebFrontendTests(unittest.TestCase):
         if screenshot_dir:
             page.set_viewport_size({"width": 1180, "height": 920})
             page.screenshot(path=Path(screenshot_dir) / "phase4a-light.png", full_page=True)
+        page.locator("#service").select_option("gemini")
+        page.evaluate("""() => {
+          const s = sessions.get("book-1");
+          s.settings.active_gemini_account_id = "g";
+          window.batchTranslatorReceive({type:"account_identity_updated", sequence:s.sequence+1,
+            payload:{service:"gemini",accounts:[{id:"g",name:"Label",profile_dir:"D:/gemini",
+              verified_profile_dir:"D:/gemini", verified_workspace:"", verified_email:"gemini@example.com"}]}});
+        }""")
+        self.assertEqual(page.locator("#account-email").text_content(), "gemini@example.com")
+        self.assertEqual(page.locator("#account-type").text_content(), "Gemini")
+        self.assertNotIn("Workspace", page.locator("#account-identity-status").text_content())
+        page.evaluate("""() => {
+          const s = sessions.get("book-1");
+          window.sendEvent = type => window.batchTranslatorReceive({type,sequence:s.sequence+1,payload:{}});
+          sendEvent('process_started');
+          sendEvent('manual_action_required');
+          window.acks = 0;
+          window.pywebview.api.continue_manual_intervention = () => new Promise(resolve => {
+            window.acks++;
+            window.acknowledge = () => {sendEvent('continue_sent'); resolve({ok:true,data:{}})};
+          });
+        }""")
+        page.locator("#continue").click(timeout=3000)
+        page.evaluate("document.querySelector('#continue').click()")
+        self.assertTrue(page.locator("#continue").is_disabled())
+        self.assertEqual(page.evaluate("window.acks"), 1)
+        page.evaluate("acknowledge()")
+        self.assertTrue(page.locator("#continue").is_disabled())
+        page.evaluate("sendEvent('manual_action_required')")
+        self.assertTrue(page.locator("#continue").is_enabled())
+        page.evaluate("""async () => {
+          sendEvent('process_completed');
+          window.bridgeCalls.length=0;
+          window.offer='15_015.jpg';
+          window.pywebview.api.save_settings = async payload => ({ok:true,data:{
+            settings:{...state.settings,...payload},saved_result:window.offer}});
+          await save(false);
+        }""")
+        # An older bridge may still offer a result. Never add an extra
+        # action or dispatch a second job in response to that event.
+        page.evaluate("""() => window.batchTranslatorReceive({
+          type:'saved_result_changed',sequence:state.sequence+1,payload:{image:'15_015.jpg'}
+        })""")
+        self.assertEqual(page.locator('#saved-result, [data-mode="download_only"]').count(), 0)
+        self.assertEqual(page.locator('.dock-actions button').count(), 5)
+        self.assertEqual(page.locator('.dock-actions [data-mode]').evaluate_all(
+            "els => els.map(el => el.dataset.mode)"), ['retry', 'force', 'main'])
+        self.assertEqual(page.locator('.dock-actions button').evaluate_all(
+            """els => new Set(els.map(el => {
+              const rect = el.getBoundingClientRect();
+              return Math.round(rect.y + rect.height / 2);
+            })).size"""), 1)
+        page.evaluate("sendEvent('auto_next_cancelled')")
+        page.locator('#source-folder').fill('D:/other')
+        page.evaluate("async () => {window.offer='';await save(false)}")
+        page.evaluate("async () => {window.offer='14_014.jpg';await save(false)}")
+        self.assertEqual(page.locator('.dock-actions button').count(), 5)
+        self.assertTrue(page.locator('[data-mode="main"]').is_enabled())
+        self.assertFalse(page.evaluate("bridgeCalls.some(row=>row[0]==='start_batch')"))
         page.close()
 
     def test_realtime_log_arriving_during_initial_snapshot_is_not_overwritten(self):

@@ -76,6 +76,10 @@
               <label class="field"><span data-i18n="start_from">Start from image</span><input id="start-from" autocomplete="off" /></label>
             </div>
 
+            <p class="field"><span data-i18n="browser_channel">Browser</span>
+              <strong id="browser-fixed" data-i18n="browser_bundled">Bundled Chromium (Playwright)</strong>
+            </p>
+
             <div class="setting-toggles">
               <button type="button" id="gemini-login" data-mode="login" class="button secondary hidden"><span data-i18n="login">Sign in</span> · Gemini</button>
               <label class="toggle-row"><input id="fallback" type="checkbox" /><span class="toggle" aria-hidden="true"></span><span data-i18n="account_fallback">Switch accounts when quota is exhausted</span></label>
@@ -120,9 +124,25 @@
           <section id="accounts-card" class="glass card accounts-card">
             <div class="section-title"><div><p class="section-kicker" data-i18n="browser_profiles">Browser profiles</p><h2 data-i18n="accounts">Accounts</h2></div><span class="account-badge"><span class="context-dot"></span><span id="account-count">1</span></span></div>
             <div class="account-fields">
-              <label class="field account-select-field"><span data-i18n="account">ChatGPT account</span><select id="account-select"></select></label>
-              <label class="field"><span data-i18n="account_name">Account name</span><input id="account-name" data-placeholder="account_name" autocomplete="off" /></label>
+              <div class="field account-select-field">
+                <label for="account-name" data-i18n="account_name">Nickname</label>
+                <div class="account-picker">
+                  <input id="account-name" data-placeholder="account_name" autocomplete="off" />
+                  <select id="account-select" data-aria-label="account" aria-label="Select account"></select>
+                </div>
+              </div>
+              <label class="field"><span data-i18n="account_email">Email address</span><output id="account-email"></output></label>
+              <label class="field"><span data-i18n="account_type">Account type</span><output id="account-type"></output></label>
             </div>
+            <label class="field hidden" id="workspace-field">
+              <span data-i18n="expected_workspace">Required workspace</span>
+              <select id="expected-workspace">
+                <option value="" data-i18n="workspace_unset">Not set</option>
+                <option value="Personal">Personal</option>
+                <option value="Business">Business</option>
+              </select>
+            </label>
+            <p id="account-identity-status" class="account-identity-status" aria-live="polite"></p>
             <div class="account-actions"><button id="account-add" type="button" data-i18n="add">Add</button><button id="account-rename" type="button" data-i18n="rename">Rename</button><button id="account-login" class="button secondary" type="button" data-i18n="login">Sign in</button><button id="account-remove" class="button danger ghost-danger" type="button" data-i18n="remove">Remove</button></div>
           </section>
 

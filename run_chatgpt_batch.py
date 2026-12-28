@@ -21,7 +21,8 @@ from progress_utils import (
     read_latest_progress, reconcile, select_sources, submit_once,
 )
 from response_reader import ASSISTANT_MESSAGE_SELECTOR, USER_MESSAGE_SELECTOR, get_assistant_response_snapshot, stop_on_unusual_activity
-from browser_profiles import prepare_profile_dir
+import workspace_guard
+from browser_profiles import browser_launch_options, prepare_profile_dir
 from image_quota import browser_offset_minutes, find_image_quota_marker, quota_evidence, response_signature
 import books34_composer as composer
 import fixed_canvas
@@ -133,7 +134,7 @@ def load_config():
     return cfg
 
 
-def normalize_chatgpt_accounts(raw_accounts, legacy_profile_dir=""):
+def normalize_chatgpt_accounts(raw_accounts, legacy_profile_dir="", *, chatgpt=True):
     """Return stable, deduplicated account records without credentials."""
     accounts = []
     seen_ids = set()
@@ -155,6 +156,7 @@ def normalize_chatgpt_accounts(raw_accounts, legacy_profile_dir=""):
                 "id": account_id,
                 "name": name,
                 "profile_dir": profile_dir,
+                **(workspace_guard.metadata(raw) if chatgpt else {}),
             })
             seen_ids.add(account_id)
             seen_profiles.add(normalized_profile)
@@ -186,7 +188,7 @@ def ordered_accounts(service):
         return [{"id": "gemini-default", "name": "Gemini 1", "profile_dir": PROFILE_DIR}]
     accounts = normalize_chatgpt_accounts(
         CFG.get(service + "_accounts"),
-        legacy_profile_dir=PROFILE_DIR,
+        legacy_profile_dir=PROFILE_DIR, chatgpt=service == "chatgpt",
     )
     active_id = str(CFG.get("active_" + service + "_account_id", "")).strip()
     active = next((item for item in accounts if item["id"] == active_id), None)
@@ -216,6 +218,7 @@ ACCOUNT_EVENT_PREFIX = "__ACCOUNT_EVENT__="
 
 MAX_RETRY_IMAGE = 3
 IMAGE_WAIT_TIMEOUT = 1800
+GEMINI_IMAGE_WAIT_TIMEOUT = 5 * 60
 SEND_VERIFY_TIMEOUT = 45
 
 PROMPT_CHEP_LAI = TRANSCRIPTION_PROMPT
@@ -704,9 +707,11 @@ def wait_signed_in_session(page, service="chatgpt", timeout=30,
 
 def launch_persistent_context(playwright, profile_dir):
     check_stop_requested()
+    options = browser_launch_options(CFG)
     profile_dir = str(prepare_profile_dir(profile_dir))
     check_stop_requested()
     return playwright.chromium.launch_persistent_context(
+        **options,
         user_data_dir=profile_dir,
         headless=False,
         accept_downloads=True,
@@ -774,7 +779,11 @@ def login_only():
             check_stop_requested()
             page = context.pages[0] if context.pages else context.new_page()
             # Keep this browser visible: the user needs it to complete sign-in.
-            login_if_needed(page)
+            from profile_identity import inspect_login
+            if not inspect_login(page, SERVICE, wait_for_continue, wait_signed_in_session,
+                                  emit_account_event, CFG.get("active_" + SERVICE + "_account_id", ""), PROFILE_DIR,
+                                  accounts=CFG.get("chatgpt_accounts") or ()):
+                return 1
             print(f"✅ Phiên {SERVICE.upper()} đã sẵn sàng.")
         except LoginNotReady as exc:
             print(f"⚠ {exc}")
@@ -808,6 +817,7 @@ def upload_image(page, img, service=None):
         return gemini_web.upload(page, img)
     else:
         wait_if_cloudflare(page)
+        workspace_guard.check(page, CFG, PROFILE_DIR, wait_for_continue, stop_on_unusual_activity)
         try:
             composer.upload(page, img)
         except composer.UploadQuotaError as exc:
@@ -826,7 +836,9 @@ def wait_upload_attached(page, timeout=90):
     print("→ Chờ nhận diện ảnh tải lên trong ô nhập")
     start = time.time()
     reason = "chưa thấy ảnh xem trước"
+    missing_preview = False
     while time.time() - start < timeout:
+        missing_preview = False
         wait_if_cloudflare(page)
         try:
             evidence = composer.get_upload_quota_evidence(page)
@@ -848,7 +860,7 @@ def wait_upload_attached(page, timeout=90):
             break
         if state["uploading"]:
             reason = "ảnh vẫn đang tải lên"
-        elif state["attachment_count"] == 1:
+        elif state["attachment_count"] == state["preview_count"] == 1 and state["reason"] == "ready" and state.get("attachment_state") == "ready":
             print("✓ Đã nhận diện ảnh tải lên trong ô nhập")
             sleep(2)
             return True
@@ -858,8 +870,13 @@ def wait_upload_attached(page, timeout=90):
             reason = "không tìm thấy ô nhập"
         else:
             reason = "chưa thấy ảnh xem trước trong ô nhập"
+            missing_preview = state["reason"] == "ready"
         sleep(1)
 
+    composer.diagnostic(page, DOWNLOAD_FOLDER, 'attachment',
+                        'attachment_missing' if missing_preview else 'attachment_unconfirmed')
+    if missing_preview:
+        raise composer.MissingPreview(f"Không xác nhận được ảnh đã tải lên vì {reason}.")
     raise TranscriptionNotConfirmedError(f"Không xác nhận được ảnh đã tải lên vì {reason}.")
 
 
@@ -1108,12 +1125,14 @@ def send_prompt(page, text, max_send_attempts=4, *, image_baseline=None):
             transcription_before = None
             if SERVICE == "chatgpt":
                 stop_on_unusual_activity(page)
+                workspace_guard.check(page, CFG, PROFILE_DIR, wait_for_continue, stop_on_unusual_activity,
+                                      draft=lambda: get_prompt_text(page), expected_text=text)
                 if text == PROMPT_CHEP_LAI:
                     transcription_before = (
                         count_submitted_prompt(page, text),
                         get_assistant_response_signature(page),
                     )
-                    composer.require_single_attachment(page)
+                    composer.require_single_attachment(page, DOWNLOAD_FOLDER)
             action_attempted = True
             try:
                 if click_send_button(page):
@@ -1519,7 +1538,7 @@ def run_dich_step(page):
         print("Gemini • Chép lại nguyên văn")
         gemini_web.submit(page, PROMPT_CHEP_LAI, "Chép", attached=True)
         pause_between_steps(CFG, "after_transcription_seconds", sleep)
-        print("Gemini • Dịch")
+        print("Gemini • Chuẩn bị dịch")
         gemini_web.submit(page, PROMPT_DICH, "Dịch")
         return True
     print("→ Chép lại nguyên văn")
@@ -1658,8 +1677,9 @@ def wait_image_generation_finished_or_image_ready(
 
 def try_create_image(page, old_imgs, image_index=None):
     if SERVICE == "gemini":
-        print("Gemini • Tạo ảnh với bản dịch")
-        return gemini_web.submit(page, gemini_web.IMAGE_PROMPT, "Tạo ảnh", image=True, timeout=IMAGE_WAIT_TIMEOUT)
+        print(f"Gemini • {gemini_web.IMAGE_PROMPT}")
+        return gemini_web.submit(page, gemini_web.IMAGE_PROMPT, "Tạo ảnh",
+                                 image=True, timeout=GEMINI_IMAGE_WAIT_TIMEOUT)
     merged_old_imgs = None
     before_response = None
     for attempt in range(1, MAX_RETRY_IMAGE + 1):
@@ -1873,6 +1893,94 @@ def download_image(page, url, path):
     raise RuntimeError("Không tải được ảnh kết quả qua các cách: " + "; ".join(errors))
 
 
+def _receipt_home():
+    snapshot = Path(os.environ['BATCH_TRANSLATOR_SETTINGS_FILE'])
+    if not snapshot.is_absolute() or snapshot.parent.name != 'run_configs':
+        raise ValueError("Missing desktop session")
+    return snapshot.parent.parent
+
+
+def _live_job_proof(page, img, destination):
+    import saved_result
+    plan = fixed_canvas.active_plan()
+    saved_result.require(plan is not None and saved_result.valid_chat(page.url) and page.url == page._book_chat)
+    saved_result.canvas_key(CFG, plan)
+    key, _, src, target = saved_result.live_files(CFG, _receipt_home(), page._book_source, published=False)
+    saved_result.require(src.resolve() == img.resolve() and target == Path(destination).resolve()
+                         and src.name == page._book_source and page._live_upload_fingerprint
+                         and gemini_web._local_source_fingerprint(src) == page._live_upload_fingerprint)
+    page._live_job_binding = (key, page.url)
+    return key
+
+
+def _publish_live(canvas, raw, destination, img, check):
+    import tempfile
+    from receipt_store import exclusive
+    dest = Path(destination)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
+        staged = Path(temp) / dest.name
+        report = canvas.publish(raw, staged, img)
+        canvas.require_final(staged, decode=True)
+        check()
+        exclusive(staged, dest)
+        canvas.require_final(dest, decode=True)
+        return report
+
+
+def _capture_result(page):
+    import saved_result
+    diagnostic = {"phase": "session"}
+    try:
+        home = _receipt_home()
+        live_key, record = saved_result.capture_live(gemini_web,page,CFG,home,fixed_canvas.active_plan(),diagnostic)
+    except gemini_web.Paused:
+        raise
+    except Exception as exc:
+        if getattr(page, "_book_manual_source_attestation", None) and not isinstance(exc, saved_result.CanvasUnreadable):
+            print("Gemini | receipt diagnostic: " + diagnostic["phase"], flush=True)
+            raise ValueError("Live evidence incomplete") from exc
+        print("Gemini | receipt diagnostic: " + diagnostic["phase"], flush=True)
+        print("Gemini • Chưa đủ bằng chứng để tải lại trong phiên sau.")
+        return None
+    def persist():
+        try:
+            saved_result.store(home, saved_result.recovery_record(CFG, home, live_key, record))
+        except Exception:
+            print("Gemini • Không lưu được thông tin khôi phục.")
+    def verify():
+        # Read the same DOM again, never mint or renew an attestation.
+        fresh, _, _ = saved_result.observe(gemini_web, page, record["chat"], None, None)
+        saved_result.require(all(fresh[k] == record[k] for k in ("source", "history", "result")))
+    persist.verify = verify
+    return persist
+
+
+def _download_only():
+    import saved_result
+    try:
+        home = _receipt_home()
+        record,_,src,_ = saved_result.load(CFG,home)
+        plan = fixed_canvas.active_plan()
+        saved_result.require(SERVICE == 'gemini' and plan and not output_file_exists(src))
+        images = get_images()
+        index = images.index(src)+1
+        check_stop_requested()
+        with sync_playwright() as p:
+            context = launch_persistent_context(p,PROFILE_DIR)
+            try:
+                page = context.pages[0] if context.pages else context.new_page()
+                saved_result.recover(gemini_web,page,CFG,home,download_gemini_image,
+                                     plan,write_progress,index)
+            finally:
+                context.close()
+        emit_batch_result(dict(mode="download_only",selected_count=1,completed_count=1,
+                              success_count=1,failure_count=0,files=[record['image']],exit_code=0))
+        return 0
+    except Exception as exc:
+        print("Gemini • Không xác minh hoặc tải được ảnh cũ. Không gửi lệnh.",type(exc).__name__)
+        return 5
+
+
 def process_one(page, image_indices, img):
     index = image_indices[img]
     save_name = get_output_name(img)
@@ -1902,13 +2010,17 @@ def process_one(page, image_indices, img):
             pass
 
     if SERVICE == "gemini":
+        page._automatic_batch = True
         gemini_web.prepare_image(page, img)
+        translated = run_dich_step(page)
     else:
-        reset_chat(page)
-        upload_image(page, img)
-        wait_upload_attached(page, timeout=90)
+        try:
+            translated = composer.prepare_and_translate(
+                page, img, reset_chat, upload_image, wait_upload_attached, run_dich_step, PROMPT_CHEP_LAI)
+        except composer.MissingPreview as exc:
+            raise TranscriptionNotConfirmedError(str(exc)) from exc
 
-    if not run_dich_step(page):
+    if not translated:
         raise PromptSendUncertainError("Hết thời gian chờ phản hồi ở bước Dịch.")
 
     pause_between_steps(CFG, "after_translation_seconds", sleep)
@@ -1922,11 +2034,26 @@ def process_one(page, image_indices, img):
 
     download_path = str(raw) if raw is not None else save_path
     if SERVICE == "gemini":
+        fingerprint = getattr(page, "_live_upload_fingerprint", None)
+        if fingerprint and gemini_web._local_source_fingerprint(img) != fingerprint:
+            raise gemini_web.Paused("Tải ảnh • tệp nguồn đã thay đổi sau khi tải lên")
         download_gemini_image(page, download_path, img_url)
     else:
         download_image(page, img_url, download_path)
 
-    report = canvas.publish(raw, save_path, img) if canvas else "OK"
+    live = getattr(page, "_live_result_check", None) if SERVICE == "gemini" else None
+    if live and canvas:
+        report = _publish_live(canvas, raw, save_path, img, live)
+        # Recheck the same job with the target now present.
+        gemini_web.guard(page, "Tải ảnh")
+        import saved_result
+        key, chat = page._live_job_binding
+        current = saved_result.live_files(CFG, _receipt_home(), page._book_source, published=True)
+        if (current[0] != key or page.url != chat or page._book_chat != chat
+                or current[3] != Path(save_path).resolve()):
+            raise gemini_web.Paused("Đã lưu ảnh, chưa xác nhận được lô hoặc chat sau khi lưu. Không gửi lại.")
+    else:
+        report = canvas.publish(raw, save_path, img) if canvas else "OK"
     if (canvas.final_exists(save_path) if canvas else is_valid_image_file(save_path)):
         write_progress(index, img.name, save_name, "done", report)
         print("✓ DONE")
@@ -1985,6 +2112,8 @@ def reopen_gemini_after_tab_crash(playwright, context, profile_dir, chat_url):
 
 
 def main():
+    if RUN_MODE == "download_only":
+        return _download_only()
     if RUN_MODE == "login":
         return login_only()
 
@@ -2151,7 +2280,7 @@ def main():
                                 account_states=account_states,
                             )
 
-                            if not parse_bool(CFG.get("auto_account_fallback_enabled", True)):
+                            if (SERVICE == "chatgpt" and workspace_guard.pinned(CFG)) or not parse_bool(CFG.get("auto_account_fallback_enabled", True)):
                                 batch_result["waiting_quota"] = True
                                 batch_result["waiting_reason"] = "Tự chuyển tài khoản đang tắt"
                                 batch_result["waiting_image"] = img.name
@@ -2236,7 +2365,7 @@ def main():
                             print(f"🔁 Chuyển sang {current_account['name']}, chạy lại ảnh {img.name}")
                             continue
 
-                        except (PromptSendUncertainError, fixed_canvas.CanvasSaveError) as exc:
+                        except (PromptSendUncertainError, fixed_canvas.CanvasSaveError, composer.AttachmentUnconfirmed) as exc:
                             stage = getattr(exc, "stage", "send_unconfirmed")
                             reason = f"{img.name}: {exc}"
                             print(f"⚠ {reason}")

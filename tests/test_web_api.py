@@ -99,6 +99,36 @@ class WebApiTests(unittest.TestCase):
             settings_path=self.settings_path,
         )
 
+    def test_download_only_bridge_deny_then_single_explicit_click(self):
+        bridge = WebBridge(self.api)
+        self.api.settings.update(service='gemini',fixed_canvas_enabled=True)
+        self.assertFalse(bridge.start_batch('download_only')['ok'])
+        self.assertFalse(self.factory.calls)
+        with patch('saved_result.offer',return_value='15_015.jpg'):
+            self.api.controller.state.auto_next_active=True
+            self.assertFalse(bridge.start_batch('download_only')['ok'])
+            self.assertFalse(self.factory.calls)
+            self.api.controller.state.auto_next_active=False
+            with self.assertRaises(ValueError):
+                self.api._start('download_only',auto_started=True)
+            result=bridge.start_batch('download_only')
+            self.assertTrue(result['ok'],result)
+            self.assertEqual(self.factory.calls[0][1]['env']['RUN_MODE'],'download_only')
+            self.assertFalse(bridge.start_batch('download_only')['ok'])
+            self.assertEqual(len(self.factory.calls),1)
+
+    def test_saved_offer_after_save_and_provider_change(self):
+        self.api.settings.update(service='gemini',fixed_canvas_enabled=True)
+        with patch('saved_result.offer',side_effect=lambda cfg,home:'15_015.jpg' if cfg['fixed_canvas_enabled'] else ''):
+            self.assertEqual(self.api._snapshot()['saved_result'],'15_015.jpg')
+            result=self.api.save_settings({'fixed_canvas_enabled':False})
+            self.assertTrue(result['ok'],result)
+            self.assertEqual(result['data']['saved_result'],'')
+            self.assertFalse(self.api.start_batch('download_only')['ok'])
+            self.api.settings.update(service='chatgpt',fixed_canvas_enabled=True)
+            self.assertFalse(self.api.start_batch('download_only')['ok'])
+            self.assertFalse(self.factory.calls)
+
     def test_failed_save_retry_and_account_rollback(self):
         from copy import deepcopy
         before = deepcopy(self.api.settings)
@@ -124,6 +154,23 @@ class WebApiTests(unittest.TestCase):
         self.api._shutdown()
         self.temp.cleanup()
 
+    def test_repo_chromium_overrides_old_selection_and_keeps_profile(self):
+        from browser_profiles import browser_launch_options
+        from desktop.runtime import save_settings, apply_form_settings
+        original = self.api.settings["profile_dir"]
+        self.settings_path.write_text(json.dumps({**self.api.settings, "browser_channel":"chrome"}),encoding="utf-8")
+        loaded = load_settings(self.settings_path, make_default_settings(self.data_dir))
+        self.assertEqual(loaded["browser_channel"], "bundled")
+        self.assertEqual(loaded["profile_dir"], original)
+        updated = apply_form_settings(loaded,{"browser_channel":"chrome"},self.data_dir)
+        self.assertEqual(updated["browser_channel"],"bundled")
+        self.assertEqual(browser_launch_options({"browser_channel":"chrome"}),{})
+        save_settings(self.settings_path,{**updated,"browser_channel":"chrome"})
+        self.assertEqual(json.loads(self.settings_path.read_text(encoding="utf-8"))["browser_channel"],"bundled")
+        launch = build_process_launch(updated, "login", app_dir=PROJECT_ROOT, environ={"PLAYWRIGHT_BROWSERS_PATH":"different"}, os_name="posix")
+        self.assertEqual(launch.env["PLAYWRIGHT_BROWSERS_PATH"],str(PROJECT_ROOT/"ms-playwright"))
+        self.assertEqual(launch.env["PROFILE_DIR"],original)
+
     def test_gemini_login_uses_its_own_profile_without_input_folder(self):
         self.api.settings.update(service="gemini", image_folder="", download_folder="")
         reply = self.api.start_batch("login")
@@ -131,6 +178,115 @@ class WebApiTests(unittest.TestCase):
         env = self.factory.calls[0][1]["env"]
         self.assertEqual((env["SERVICE"], env["RUN_MODE"]), ("gemini", "login"))
         self.assertEqual(env["PROFILE_DIR"], self.api.settings["gemini_profile_dir"])
+
+    def test_workspace_binding_and_observation_are_separate(self):
+        self.api.settings["service"] = "chatgpt"
+        account = self.api._accounts()[0]
+        key = account["id"]
+        self.assertTrue(self.api.save_settings({"workspace_account_id":key, "expected_workspace":"Personal"})["ok"])
+        self.api.controller.state.current_run_mode = "login"
+        event = dict(event="account_identity_checked", service="chatgpt", account_id=key,
+                     profile_dir=account["profile_dir"], email="test@example.com",
+                     workspace="Business", workspace_type="Business")
+        self.api._render_account_event(event)
+        self.api.controller.state.current_run_mode = ""
+        self.assertTrue(self.api.rename_account(key, "New name")["ok"])
+        saved = load_settings(self.settings_path, make_default_settings(self.data_dir))
+        row = saved["chatgpt_accounts"][0]
+        self.assertEqual((row["expected_workspace"], row["verified_workspace_type"]), ("Personal","Business"))
+
+    def test_login_event_framing_and_persistence(self):
+        prompt = "Cho xac nhan kiem tra tai khoan... "
+        marker = "__ACCOUNT_EVENT__="
+        self.api.controller.state.current_run_mode = "login"
+        for service in ("gemini", "chatgpt"):
+            self.api.settings["service"] = service
+            account = self.api._accounts()[0]
+            event = dict(event="account_identity_checked", service=service,
+                         account_id=account["id"], profile_dir=account["profile_dir"],
+                         email="test@example.com", workspace="Business" if service == "chatgpt" else "")
+            def feed(line):
+                self.api.controller.handle_worker_output(line + "\n")
+                self.api._dispatch_once()
+            joined = prompt + marker
+            for bad in ("other " + joined + json.dumps(event), joined + "{",
+                        joined + json.dumps(event) + " extra", joined + "[]",
+                        joined + json.dumps(dict(event, account_id="different")),
+                        joined + json.dumps(dict(event, service="other")),
+                        joined + json.dumps(dict(event, profile_dir="other")),
+                        joined + json.dumps(dict(event, email=["fake@example.com"])),
+                        joined + json.dumps(dict(event, event="account_switched"))):
+                feed(bad)
+                self.assertNotIn("verified_email", self.api._accounts()[0])
+            for prefix, email in ((joined, "first@example.com"), (marker, "second@example.com")):
+                feed(prefix + json.dumps(dict(event, email=email), sort_keys=True))
+                saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
+                reloaded = load_settings(self.settings_path, make_default_settings(self.data_dir))
+                row = saved[service + "_accounts"][0]
+                self.assertEqual(reloaded[service + "_accounts"][0]["verified_email"], email)
+                self.assertEqual((row["verified_email"], row["verified_workspace"],
+                                  row["verified_profile_dir"]), (email, event["workspace"], account["profile_dir"]))
+                update = [m for m in self.api.sent_events if m["type"] == "account_identity_updated"][-1]
+                self.assertEqual(update["payload"]["accounts"][0]["verified_email"], email)
+                self.assertEqual(update["payload"]["service"], service)
+
+    def test_empty_chatgpt_identity_does_not_stamp_an_empty_success(self):
+        self.api.controller.state.current_run_mode = "login"
+        self.api.settings["service"] = "chatgpt"
+        account = self.api._accounts()[0]
+        event = dict(event="account_identity_checked", service="chatgpt",
+                     account_id=account["id"], profile_dir=account["profile_dir"],
+                     email="", workspace="")
+        before = account.copy()
+        self.api._render_account_event(event)
+        self.assertEqual(self.api._accounts()[0], before)
+        self.api._render_account_event(dict(event, email="test@example.org",
+                                            workspace="Business", workspace_type="Business"))
+        saved = self.settings_path.read_bytes()
+        self.api._render_account_event(event)
+        self.assertEqual(self.settings_path.read_bytes(), saved)
+        self.assertEqual(self.api._accounts()[0]["verified_workspace_type"], "Business")
+
+    def test_failed_identity_save_keeps_last_persisted_profile(self):
+        self.api.controller.state.current_run_mode = "login"
+        for service in ("gemini", "chatgpt"):
+            with self.subTest(service=service):
+                self.api.settings["service"] = service
+                account = self.api._accounts()[0]
+                event = dict(event="account_identity_checked", service=service,
+                             account_id=account["id"], profile_dir=account["profile_dir"],
+                             email="saved@example.com",
+                             workspace="Business" if service == "chatgpt" else "")
+                self.api._render_account_event(event)
+                before = self.api._accounts()[0].copy()
+                self.assertEqual(before["verified_email"], "saved@example.com")
+                persisted = self.settings_path.read_bytes()
+                seq = self.api.sequence
+                with patch("desktop.web_api.write_settings", side_effect=OSError("disk full")):
+                    self.api._render_account_event(dict(event, email="unsaved@example.com"))
+                self.assertEqual(self.api._accounts()[0], before)
+                self.assertEqual(self.settings_path.read_bytes(), persisted)
+                self.assertFalse(any(e["type"] == "account_identity_updated"
+                                     for e in self.api.sent_events if e["sequence"] > seq))
+
+    def test_identity_event_only_for_current_login_and_profile(self):
+        self.api.settings["service"] = "gemini"
+        account = self.api._accounts()[0]
+        event = {"event":"account_identity_checked", "service":"gemini",
+                 "account_id":account["id"], "profile_dir":account["profile_dir"],
+                 "email":"verified@example.com", "workspace":"ignored"}
+        self.api._render_account_event(event)
+        self.assertNotIn("verified_email", self.api._accounts()[0])
+        self.api.controller.state.current_run_mode = "login"
+        self.api._render_account_event({**event, "profile_dir":"other"})
+        self.assertNotIn("verified_email", self.api._accounts()[0])
+        self.api._render_account_event(event)
+        self.assertEqual(self.api._accounts()[0]["verified_email"],"verified@example.com")
+        self.assertEqual(self.api._accounts()[0]["verified_workspace"],"")
+        saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["gemini_accounts"][0]["verified_email"],"verified@example.com")
+        self.api._render_account_event({**event,"email":""})
+        self.assertEqual(self.api._accounts()[0]["verified_email"],"")
 
     def test_get_initial_state_is_single_complete_envelope(self):
         response = self.api.get_initial_state()
@@ -541,6 +697,33 @@ class WebApiTests(unittest.TestCase):
         self.assertIn("Account One", log)
         self.assertNotIn("ChatGPT:", log)
         self.assertNotIn("None", log)
+
+    def test_gemini_short_status_and_hard_stops(self):
+        from desktop.web_api import _display_log
+        detail = 'Gemini | live download diagnostic: '
+        for code, message in [('account_unknown','Mở ảnh đại diện'),
+                              ('account_mismatch','Tài khoản không khớp')]:
+            display = _display_log(detail+code+' {"control":"hidden"}\n')
+            self.assertIn(message, display)
+            self.assertNotIn('control', display)
+        for reason in ['Gemini từ chối yêu cầu','Google yêu cầu xác minh','Đã hết lượt tạo ảnh']:
+            self.assertIn(reason, _display_log("Gemini • " + reason + "\n"))
+        self.assertIn("Đã nhập lệnh dịch",_display_log("Gemini • Dịch • đã gõ vào ô nhập đang nhận phím\n"))
+
+    def test_short_display_full_copy(self):
+        self.api.settings["download_folder"] = str(self.data_dir / "output")
+        detail = 'Gemini | prior receipt diagnostic: {"detail":"' + 'x'*5000 + '"}\n'
+        alert = "Gemini • Đã hết lượt tạo ảnh\n"
+        raw = "Gemini • Dịch\n" + detail + "MANUAL_ACTION_REQUIRED\n" + alert
+        self.api.controller.append_log(raw)
+        self.api._dispatch_once()
+        view = self.api._snapshot()['log_history']
+        self.assertEqual(view, "Gemini • Dịch\n⏸ Cần kiểm tra.\n" + alert)
+        self.assertIn(view, [e['payload']['text'] for e in self.api.sent_events if e['type']=='log_appended'])
+        with patch.object(self.api, "_copy_text") as copy:
+            self.assertTrue(self.api.copy_log()['ok'])
+            copy.assert_called_once_with(raw)
+        self.assertEqual(Path(self.api.export_log()['data']['path']).read_text(encoding="utf-8"),raw)
 
     def test_export_copy_and_clear_log_use_python_history(self):
         self.api.settings["download_folder"] = str(self.data_dir / "output")

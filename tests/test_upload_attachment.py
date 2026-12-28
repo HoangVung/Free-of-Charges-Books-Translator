@@ -26,7 +26,14 @@ class UploadAttachmentTests(unittest.TestCase):
             "upload_worker", PROJECT_ROOT / "run_chatgpt_batch.py"
         )
         cls.worker = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cls.worker)
+        # These fixtures exercise ChatGPT, regardless of the desktop's saved service.
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        with patch.dict(os.environ, {
+            "BATCH_TRANSLATOR_SETTINGS_FILE": "",
+            "SERVICE": "chatgpt", "DOWNLOAD_FOLDER": folder.name,
+        }):
+            spec.loader.exec_module(cls.worker)
         cls.playwright = sync_playwright().start()
         options = {"headless": True}
         if os.environ.get("BATCH_TEST_BROWSER"):
@@ -49,6 +56,14 @@ class UploadAttachmentTests(unittest.TestCase):
     def show(self, html):
         self.page.set_content(html)
         self.page.wait_for_function("Array.from(document.images).every(img => img.complete)")
+
+    def confirm_upload(self, selector="img"):
+        # Rendering a data/blob thumbnail is a separate step from server completion.
+        before = self.worker.composer.inspect(self.page)
+        self.assertEqual(before["preview_count"], 1)
+        self.assertEqual(before["attachment_count"], 0)
+        self.assertEqual(before["attachment_state"], "unconfirmed")
+        self.page.locator(selector).evaluate("el => el.setAttribute('data-upload-status', 'completed')")
 
     def wait_attached(self):
         # Advance only the worker's polling clock; DOM checks still use Chromium.
@@ -105,6 +120,7 @@ class UploadAttachmentTests(unittest.TestCase):
                 </div>
             </main>
         """)
+        self.confirm_upload()
         self.assertTrue(self.wait_attached())
 
     def test_icon_words_inside_valid_png_base64_are_not_icon_url_hints(self):
@@ -122,6 +138,7 @@ class UploadAttachmentTests(unittest.TestCase):
                 self.assertIn(word.lower(), src.lower())
                 self.show(f'<form><img src="{src}"><div id="prompt-textarea" contenteditable="true"></div></form>')
                 self.assertEqual(self.page.evaluate('document.images[0].naturalWidth'), 320)
+                self.confirm_upload()
                 self.assertTrue(self.wait_attached())
 
     def test_existing_draft_does_not_get_a_second_file(self):
@@ -149,13 +166,15 @@ class UploadAttachmentTests(unittest.TestCase):
             with patch.object(ElementHandle, "set_input_files", timeout_after_change):
                 self.worker.composer.upload(self.page, path, timeout=2)
             self.page.wait_for_function("document.images[0]?.naturalWidth > 0")
+            self.confirm_upload()
             self.worker.composer.require_single_attachment(self.page)
             self.assertEqual(self.page.evaluate("changes"), 1)
 
     def test_duplicate_appearing_after_upload_blocks_both_workers_before_send(self):
         import run_chatgpt_batch_books34 as books
         for worker in (self.worker, books):
-            with self.subTest(worker=worker.__name__):
+            with self.subTest(worker=worker.__name__), patch.object(worker, "SERVICE", "chatgpt"), \
+                    patch.object(worker, "DOWNLOAD_FOLDER", self.worker.DOWNLOAD_FOLDER):
                 self.show(f"""<main><aside><img src="{image_url()}"></aside>
                     <form><img src="{image_url()}">
                     <div id="prompt-textarea" contenteditable="true" style="height:40px"></div>
@@ -163,6 +182,7 @@ class UploadAttachmentTests(unittest.TestCase):
                     <script>window.sends=0;document.querySelector('form').onsubmit=e=>{{
                       e.preventDefault();sends++;
                     }}</script></main>""")
+                self.confirm_upload("form img")
                 worker.composer.require_single_attachment(self.page)
                 self.page.locator("form img").evaluate("""img=>{
                     const copy=img.cloneNode();img.after(copy);return copy.decode()
@@ -178,6 +198,7 @@ class UploadAttachmentTests(unittest.TestCase):
             <div class="composer-attachment-surface"><img width="40" height="40" src="{image_url()}"></div>
             <div id="composer-background"><textarea name="prompt-textarea"></textarea></div>
             </form></main>""")
+        self.confirm_upload()
         self.assertTrue(self.wait_attached())
         self.worker.composer.require_single_attachment(self.page)
 
@@ -227,6 +248,7 @@ class UploadAttachmentTests(unittest.TestCase):
             with patch.object(self.worker, 'sleep'):
                 self.worker.upload_image(self.page, image, service='chatgpt')
             self.page.wait_for_function("document.querySelector('#previews img')?.naturalWidth > 0")
+            self.confirm_upload()
             self.assertTrue(self.wait_attached())
             with patch.object(self.worker, 'sleep'), patch.object(self.worker, 'wait_if_cloudflare'):
                 self.assertTrue(self.worker.send_prompt(self.page, self.worker.PROMPT_CHEP_LAI))
@@ -274,12 +296,14 @@ class UploadAttachmentTests(unittest.TestCase):
         ):
             with self.subTest(composer=composer):
                 self.show(composer.format(image=f'<img src="{image_url()}">'))
+                self.confirm_upload()
                 self.assertTrue(self.wait_attached())
 
     def test_deep_unnamed_wrappers_do_not_need_composer_class_names(self):
         self.show('<main><div><img src="' + image_url() + '">' +
                   '<div>' * 8 + '<div id="prompt-textarea" contenteditable="true"></div>' +
                   '</div>' * 8 + '</div></main>')
+        self.confirm_upload()
         self.assertTrue(self.wait_attached())
 
     def test_hidden_stale_editor_does_not_hide_visible_attachment(self):
@@ -289,6 +313,7 @@ class UploadAttachmentTests(unittest.TestCase):
                 <rich-textarea><div class="ql-editor" contenteditable="true"></div></rich-textarea>
             </div>
         """)
+        self.confirm_upload()
         self.assertTrue(self.wait_attached())
 
     def test_history_images_are_not_attachments(self):
@@ -367,4 +392,5 @@ class UploadAttachmentTests(unittest.TestCase):
                 </div>
             </div></form></main>
         """)
+        self.confirm_upload()
         self.assertTrue(self.wait_attached())

@@ -315,13 +315,39 @@ function renderAccounts() {
   accounts.forEach((account) => {
     const option = document.createElement("option");
     option.value = account.id;
-    option.textContent = account.name;
+    const verified = !!account.profile_dir && account.verified_profile_dir === account.profile_dir;
+    const email = verified && account.verified_email;
+    const workspace = verified && account.verified_workspace;
+    const lastChecked = settings.language === "vi" ? "lần kiểm tra cuối" : "last checked";
+    option.textContent = [account.name, email, settings.service === "chatgpt" && workspace].filter(Boolean).join(" · ");
+    if (verified && account.verified_at) option.title = lastChecked + ": " + new Date(account.verified_at).toLocaleString();
     option.selected = account.id === settings[`active_${settings.service}_account_id`];
     select.append(option);
   });
   const active = accounts.find((item) => item.id === select.value);
   $("#account-name").value = active?.name || "";
+  $("#workspace-field").classList.toggle("hidden", settings.service !== "chatgpt");
+  $("#expected-workspace").value = settings.service === "chatgpt"
+    ? (active && state.draft?.workspace_account_id === active.id
+      ? state.draft.expected_workspace : active?.expected_workspace || "") : "";
+  renderIdentity(active, settings.service);
   $("#account-count").textContent = String(accounts.length);
+}
+
+function renderIdentity(active, service) {
+  const valid = !!active?.profile_dir && active.verified_profile_dir === active.profile_dir;
+  const vi = state.language === "vi";
+  const unknown = vi ? "Chưa xác minh" : "Not verified";
+  const email = valid && active?.verified_email;
+  const workspace = valid && active?.verified_workspace;
+  const checked = valid && active?.verified_at ? new Date(active.verified_at).toLocaleString() : "";
+  $("#account-email").textContent = email || unknown;
+  $("#account-type").textContent = service === "gemini" ? "Gemini" : "ChatGPT";
+  $("#account-identity-status").textContent = [
+    service === "chatgpt" && (vi ? "Không gian làm việc: " : "Workspace: ") + (workspace || unknown),
+    service === "chatgpt" && (vi ? "Loại đã xác minh: " : "Verified type: ") + ((valid && active?.verified_workspace_type) || unknown),
+    checked && (vi ? "Kiểm tra lần cuối: " : "Last checked: ") + checked
+  ].filter(Boolean).join(" · ");
 }
 
 function formPayload() {
@@ -329,6 +355,10 @@ function formPayload() {
     image_folder: $("#source-folder").value,
     download_folder: $("#output-folder").value,
     profile_dir: $("#profile-folder").value,
+    ...($("#service").value === "chatgpt" ? {
+      workspace_account_id: state.settings.active_chatgpt_account_id,
+      expected_workspace: $("#expected-workspace").value
+    } : {}),
     batch_size: $("#batch-size").value,
     start_from: $("#start-from").value,
     auto_next_enabled: $("#auto-next").checked,
@@ -391,13 +421,13 @@ function renderController() {
   setAttribute($("#progress"), "aria-valuetext", `${done} / ${total} (${Math.round(percent)}%)`);
   setText($("#progress-text"), `${done} / ${total} (${Math.round(percent)}%)`);
   $("#manual-banner").classList.toggle("hidden", !manual);
-  setProperty($("#continue"), "disabled", !manual);
+  setProperty($("#continue"), "disabled", !manual || !!state.continuePending);
   setProperty($("#stop"), "disabled", !running && !autoNext);
   $("#run-strip").classList.toggle("hidden", !running);
   setText($("#strip-book"), $("#active-book").textContent);
   setText($("#strip-state"), `${manual ? t("tab_attention") : t("status_running")} · ${done}/${total}`);
   $$('[data-mode]').forEach((button) => { setProperty(button, "disabled", running || launchPending); });
-  ["account-select", "account-name", "account-add", "account-rename", "account-remove", "account-login"].forEach((id) => {
+  ["expected-workspace", "account-select", "account-name", "account-add", "account-rename", "account-remove", "account-login"].forEach((id) => {
     setProperty($(`#${id}`), "disabled", running || launchPending);
   });
 
@@ -469,6 +499,10 @@ window.batchTranslatorReceive = (message) => {
     target.controller.last_attempted_account = {
       id: payload.event.account_id, name: payload.event.account_name || "ChatGPT",
     };
+  }
+  if (message.type === "account_identity_updated") {
+    target.settings[`${payload.service}_accounts`] = payload.accounts;
+    if (target === state) renderAccounts();
   }
   if (message.type === "account_event" && payload.event?.event === "account_switched") {
     target.settings[`active_${target.settings.service}_account_id`] = payload.event.account_id;
@@ -595,11 +629,20 @@ function bind() {
     "run-now": "run_auto_next_now", "open-output": "open_output_folder", "copy-log": "copy_log", "export-log": "export_log", "clear-log": "clear_log"}).forEach(([id, method]) => {
     $(`#${id}`).addEventListener("click", async () => {
       const target = state;
+      // One acknowledgement per session while the desktop bridge is in flight.
+      if (id === "continue") {
+        if (target.continuePending || !target.controller.manual_action_required) return;
+        target.continuePending = true;
+        renderController();
+      }
       try {
         const data = await sessionApi(target, method);
         if (data.state) acceptSnapshot(target, data.state);
-        if (target === state) renderController();
       } catch (error) { showError(error, target); }
+      finally {
+        if (id === "continue") target.continuePending = false;
+        if (target === state) renderController();
+      }
     });
   });
   $("#confirm-output").addEventListener("click", async () => {
@@ -631,6 +674,8 @@ function bind() {
     const version = ++preferenceVersions.language;
     state.language = event.target.value;
     renderText();
+    const service = $("#service").value;
+    renderIdentity(state.settings[`${service}_accounts`]?.find(item => item.id === $("#account-select").value), service);
     try {
       const language = event.target.value;
       await api("set_language", language);
@@ -644,6 +689,7 @@ function bind() {
     const service = $("#service").value;
     const active = state.settings[`${service}_accounts`]?.find(item => item.id === state.settings[`active_${service}_account_id`]);
     $("#profile-folder").value = active?.profile_dir || state.settings.gemini_profile_dir;
+    $("#expected-workspace").value = active?.expected_workspace || "";
     renderLayoutOptions();
     captureDraft();
     renderAccounts();
@@ -680,7 +726,7 @@ function bind() {
   ["source-folder", "output-folder", "profile-folder"].forEach((id) => {
     $(`#${id}`).addEventListener("input", updatePathPresentation);
   });
-  $$('#configuration-card input, #configuration-card select, #account-name').forEach((node) => {
+  $$('#configuration-card input, #configuration-card select, #account-name, #expected-workspace').forEach((node) => {
     node.addEventListener("input", () => captureDraft());
     node.addEventListener("change", () => captureDraft());
   });
@@ -692,7 +738,11 @@ async function accountAction(method, id, name) {
   target.launchPending = true;
   renderController();
   try {
-    if (target.draft.service !== target.settings.service) await save(false, target);
+    const prior = target.settings.chatgpt_accounts?.find(a => a.id === target.settings.active_chatgpt_account_id);
+    if (target.draft.service !== target.settings.service ||
+        (target.draft.service === "chatgpt" && target.draft.expected_workspace !== (prior?.expected_workspace || ""))) {
+      await save(false, target);
+    }
     const args = method === "add_account" ? [name] : method === "rename_account" ? [id, name] : [id];
     const data = await sessionApi(target, method, ...args);
     target.settings[`${target.settings.service}_accounts`] = data.accounts;

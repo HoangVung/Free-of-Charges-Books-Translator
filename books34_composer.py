@@ -4,12 +4,30 @@ Diagnostics contain structural counts/flags only, never page text, URLs or HTML.
 """
 import json
 import mimetypes
+import os
 import time
 import uuid
 from pathlib import Path
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from worker_control import WorkerStopRequested, check_stop_requested
+from response_reader import stop_on_unusual_activity
+
+FILE_TIMEOUT_MS = 15000
+
+
+class AttachmentUnconfirmed(RuntimeError):
+    """Keep the current page stopped when upload completion is not verified."""
+    stage = "attachment_unconfirmed"
+    step = "attachment"
+
+
+class MissingPreview(AttachmentUnconfirmed):
+    """The attachment poll ended before any transcription was attempted."""
+
+
+class PreviewLost(WorkerStopRequested):
+    """Only raised by the last attachment check before the first send."""
 
 EDITORS = (
     '#prompt-textarea, textarea[name="prompt-textarea"], #mobile-composer-prompt, '
@@ -18,7 +36,7 @@ EDITORS = (
     '[role="textbox"][contenteditable="true"], form[data-chatgpt-composer] textarea, '
     'div[contenteditable="true"]'
 )
-PROBE = r"""() => {
+PROBE = r"""(diagnose=false) => {
  const visible = el => {
    const r=el.getBoundingClientRect(), s=getComputedStyle(el);
    return r.width>0 && r.height>0 && s.display!=='none' && !['hidden','collapse'].includes(s.visibility);
@@ -59,18 +77,110 @@ PROBE = r"""() => {
       Array.from(parent.querySelectorAll('form')).some(el=>el!==form)) break;
    if(parent.matches('#composer-background,[data-testid="composer"],[data-testid="composer-container"],[data-type="unified-composer"],[class*="ComposerLayoutRoot-"]')) uploadRoot=parent;
  }
- const previews=uploadRoot?Array.from(uploadRoot.querySelectorAll('img')).filter(img=>{
-   if(!visible(img)||img.closest(outside))return false;
-   const r=img.getBoundingClientRect(), src=img.currentSrc||img.getAttribute('src')||'';
+ // A thumbnail is evidence that selection occurred, not that the provider
+ // accepted the upload. Keep a bounded composer-only attachment assessment.
+ const chipSelector='.composer-attachment-surface,[data-testid*="attachment-preview"],[data-testid="attachment"],[data-testid="file-attachment"],[data-attachment-id],[data-file-id],[data-upload-status],[data-upload-state],[data-attachment-status],[data-attachment-state]';
+ const inComposer=el=>!!uploadRoot && uploadRoot.contains(el) && !el.closest(outside) &&
+   el.closest('[role="dialog"]')===anchor?.closest('[role="dialog"]');
+ const shown=el=>inComposer(el) && visible(el) && !el.closest('[hidden],[aria-hidden="true"]');
+ const previewNodes=uploadRoot?Array.from(uploadRoot.querySelectorAll('img,[role="img"]')).filter(el=>{
+   if(!shown(el) || (!el.matches('img') && el.querySelector('img'))) return false;
+   const r=el.getBoundingClientRect(), src=el.currentSrc||el.getAttribute('src')||'';
    const icon=!src.startsWith('data:')&&!src.startsWith('blob:')&&/avatar|emoji|icon/i.test(src);
-   const marked=img.closest('.composer-attachment-surface,[data-testid*="attachment-preview"]');
-   const largeEnough=(r.width>40&&r.height>40)||(marked&&r.width>=32&&r.height>=32);
-   return largeEnough&&!icon&&!src.startsWith('data:image/svg');
+   const marked=el.closest(chipSelector);
+   // The dimensions are solely a filter for unmarked decorative images,
+   // not a location or readiness criterion. Named chips may be compact.
+   const largeEnough=(r.width>40&&r.height>40)||(marked&&inComposer(marked)&&r.width>=16&&r.height>=16);
+   return largeEnough&&!icon&&!src.startsWith('data:image/svg') &&
+     (el.matches('img') || !!(marked&&inComposer(marked)));
  }):[];
- const attachments=previews.filter(img=>img.complete&&img.naturalWidth>0);
- const uploadNodes=uploadRoot?Array.from(uploadRoot.querySelectorAll(attachmentSelector)):[];
- const uploading=uploadNodes.some(el=>visible(el)&&(el.matches('[aria-busy="true"],[role="progressbar"]')||Array.from(el.querySelectorAll('[role="progressbar"],[aria-busy="true"]')).some(visible))) || !!(uploadRoot && Array.from(uploadRoot.querySelectorAll('[role="progressbar"]')).some(visible));
- const uploadError=uploadNodes.some(el=>visible(el)&&Array.from(el.querySelectorAll('[role="alert"],[data-testid*="error"]')).some(visible));
+ const chips=uploadRoot?Array.from(uploadRoot.querySelectorAll(chipSelector)).filter(shown):[];
+ // A semantic image chip can use a CSS thumbnail or a lazy/broken img.
+ // Count standalone chips only once; never count generic upload controls.
+ const standalone=chips.filter(el=>!previewNodes.some(img=>el.contains(img)) &&
+   !chips.some(other=>other!==el&&el.contains(other)) &&
+   !chips.some(other=>other!==el&&other.contains(el)&&previewNodes.some(img=>other.contains(img))) &&
+   (el.matches('[data-file-id],[data-attachment-id]') ||
+    /(?:^|\s)(?:image|photo|ảnh|hình ảnh)(?:\s|$)/i.test(el.getAttribute('aria-label')||'')));
+ const previews=[...previewNodes,...standalone];
+ const uploadStateKeys=['data-upload-status','data-upload-state','data-attachment-status','data-attachment-state'];
+ const states=el=>uploadStateKeys.concat(el.matches(chipSelector)?['data-state']:[])
+   .map(key=>(el.getAttribute(key)||'').toLowerCase().trim()).filter(Boolean);
+ const imageSemantic=el=>el.matches('img,[role="img"]') ||
+   /^image\//i.test(el.getAttribute('data-mime-type')||'') ||
+   /(?:^|\s)(?:image|photo|\u1ea3nh|h\u00ecnh \u1ea3nh)(?:\s|$)/i.test(el.getAttribute('aria-label')||'') ||
+   /\.(?:png|jpe?g|webp|gif|bmp)(?:$|\s)/i.test(el.getAttribute('data-file-name')||'');
+ const readyState=/^(?:uploaded|complete|completed|success|succeeded|ready|finished)$/;
+ const pendingState=/^(?:uploading|pending|processing|loading|queued|in[-_ ]progress)$/;
+ const failedState=/^(?:failed|error|cancelled|canceled|rejected)$/;
+ const nodesFor=el=>{
+   const nodes=[el];
+   for(let parent=el.parentElement;parent&&parent!==uploadRoot&&inComposer(parent);parent=parent.parentElement)
+     if(parent.matches(chipSelector)) nodes.push(parent);
+   return nodes;
+ };
+ const uploadNodes=uploadRoot?Array.from(uploadRoot.querySelectorAll(attachmentSelector+','+chipSelector)).filter(shown):[];
+ const pendingMarker=el=>el.matches('[aria-busy="true"],[role="progressbar"],progress') ||
+   states(el).some(value=>pendingState.test(value)) ||
+   /^(?:uploading(?: image| file)?|đang tải(?: lên| tệp| ảnh)?)(?:\s|$)/i.test(el.getAttribute('aria-label')||'');
+ const errorMarker=el=>el.matches('[role="alert"],[data-testid*="error"]') ||
+   states(el).some(value=>failedState.test(value));
+ const descendants=(el,predicate)=>Array.from(el.querySelectorAll('[role="progressbar"],progress,[aria-busy],[aria-label],[role="alert"],[data-testid*="error"],[data-upload-status],[data-upload-state],[data-attachment-status],[data-attachment-state],[data-state]'))
+   .some(child=>shown(child)&&predicate(child));
+ const uploading=uploadNodes.some(el=>pendingMarker(el)||descendants(el,pendingMarker)) ||
+   !!(uploadRoot&&Array.from(uploadRoot.querySelectorAll('[role="progressbar"],progress')).some(shown));
+ const uploadError=uploadNodes.some(el=>errorMarker(el)||descendants(el,errorMarker));
+ const explicitMarker=node=>uploadStateKeys.some(key=>readyState.test((node.getAttribute(key)||'').toLowerCase().trim())) ||
+     /^(?:upload(?:ed)? (?:complete|completed|successful)|file uploaded|image uploaded)$/i.test((node.getAttribute('aria-label')||'').trim());
+ const serverImage=(el,nodes)=>{
+   const src=el.currentSrc||el.getAttribute('src')||'';
+     try {
+       const url=new URL(src);
+       if(url.protocol!=='https:') return false;
+       const firstParty=url.hostname==='chatgpt.com' || url.hostname==='chat.openai.com';
+       return (firstParty && /^\/backend-api(?:\/estuary\/content|\/files\/[^/]+)(?:\/|$)/.test(url.pathname) &&
+               (/(?:^|[-_])file[-_]/i.test(url.searchParams.get('id')||'') || /\/files\/file[-_]/i.test(url.pathname))) ||
+              ((url.hostname==='files.oaiusercontent.com'||url.hostname.endsWith('.oaiusercontent.com')) &&
+                 nodes.some(node=>/^file[-_]/i.test(node.getAttribute('data-file-id')||'')));
+     } catch {return false;}
+ };
+ const evidence=previews.map(el=>{
+   const nodes=nodesFor(el);
+   const ownState=nodes.flatMap(states);
+   if(ownState.some(value=>pendingState.test(value)||failedState.test(value)) ||
+      nodes.some(node=>pendingMarker(node)||errorMarker(node))) return 'blocked';
+   // Explicit upload-complete status is independent of thumbnail decoding.
+   // A generic data-state=open/closed does not establish readiness.
+   const explicitReady=nodes.some(explicitMarker);
+   if(imageSemantic(el) && explicitReady) return 'explicit_complete';
+   // A loaded remote image in a named attachment chip is server-side
+   // evidence. Local blob/data thumbnails and ordinary page images are not.
+   if(el.matches('img') && el.complete && el.naturalWidth>0 && serverImage(el,nodes) &&
+      nodes.some(node=>node.matches(chipSelector))) return 'remote_attachment';
+   return 'unconfirmed';
+ });
+ // Diagnostic only. Keep a closed vocabulary and never serialize DOM values.
+ // A matching status elsewhere in the composer is not proof for this preview.
+ const attachmentDetails=diagnose ? previews.slice(0,4).map(el=>{
+   const nodes=nodesFor(el);
+   const src=el.currentSrc||el.getAttribute('src')||'';
+   const source=!src?'none':src.startsWith('blob:')?'blob':src.startsWith('data:')?'data':
+     src.startsWith('https:')?'https':'other';
+   const statusKeys=uploadStateKeys.filter(key=>nodes.some(node=>node.hasAttribute(key)));
+   return {
+     source, image_element:el.matches('img'), decoded:!!(el.complete&&el.naturalWidth>0),
+     semantic_image:imageSemantic(el), named_chip:nodes.some(node=>node.matches(chipSelector)),
+     file_marker:nodes.some(node=>node.matches('[data-file-id],[data-attachment-id]')),
+     status_keys:statusKeys,
+     explicit_ready:nodes.some(explicitMarker),
+     ready_elsewhere:uploadNodes.some(node=>!nodes.includes(node)&&explicitMarker(node)),
+     generic_ready:nodes.some(node=>readyState.test((node.getAttribute('data-state')||'').trim().toLowerCase())),
+     server_match:serverImage(el,nodes)
+   };
+ }):null;
+ const attachments=previews.filter((el,index)=>['explicit_complete','remote_attachment'].includes(evidence[index]));
+ const attachmentState=uploadError?'failed':uploading?'pending':!previews.length?'missing':
+   previews.length>1?'multiple':attachments.length===1?'ready':'unconfirmed';
  const controls=uploadRoot?Array.from(uploadRoot.querySelectorAll('[aria-controls]')):[];
  const eligible=files.filter(el=>editor && root && !el.matches(':disabled,[capture],[webkitdirectory],[directory]') && !el.closest('[inert],[aria-disabled="true"],'+outside) &&
    el.closest('[role="dialog"]')===editor.closest('[role="dialog"]') && (
@@ -81,14 +191,21 @@ PROBE = r"""() => {
      })) || (el.id==='upload-files' && (!el.form || el.form===form))));
  eligible.sort((a,b)=>Number(b.id==='upload-files')-Number(a.id==='upload-files'));
  let reason=!root?'composer_missing':!editor?'editor_disabled':uploadError?'upload_error':uploading?'uploading':generating?'generating':'ready';
- return {editor_index:editor?editors.indexOf(editor):-1, root, editor, upload_root:uploadRoot, files:eligible,
+ const preview=previews.length===1 && evidence[0]==='unconfirmed' && previews[0].matches('img') &&
+   nodesFor(previews[0]).some(node=>node.matches(chipSelector)) ? previews[0] : null;
+ return {editor_index:editor?editors.indexOf(editor):-1, root, editor, preview, upload_root:uploadRoot, files:eligible,
    file_indices:eligible.map(el=>files.indexOf(el)),
-   state:{reason,editor_count:candidates.length,editable:!!editor,composer_found:!!root,attachment_count:attachments.length,preview_count:previews.length,uploading,upload_error:uploadError,generating,file_input_count:files.length,composer_file_input_count:eligible.length}};
+   state:{...(diagnose?{attachment_details:attachmentDetails}:{}),reason,editor_count:candidates.length,editable:!!editor,composer_found:!!root,attachment_count:attachments.length,preview_count:previews.length,attachment_state:attachmentState,attachment_evidence:evidence,uploading,upload_error:uploadError,generating,file_input_count:files.length,composer_file_input_count:eligible.length}};
 }""".replace('__EDITOR_SELECTOR__', json.dumps(EDITORS))
 
 
 def inspect(page):
-    return page.evaluate('(' + PROBE + ')().state')
+    state = page.evaluate('(' + PROBE + ')().state')
+    receipt = vars(page).get('_book3_receipt')
+    if receipt is not None and receipt.verify(PROBE, state):
+        state.update(attachment_count=1, attachment_state='ready',
+                     attachment_evidence=['confirmed_web_upload'])
+    return state
 
 
 def editor(page):
@@ -185,11 +302,80 @@ def require_empty_composer(state):
         _stop_attachment("Ô nhập đã có ảnh hoặc đang tải tệp, không đính kèm thêm")
 
 
-def require_single_attachment(page):
-    state = inspect(page)
-    if (state["preview_count"] != 1 or state["attachment_count"] != 1
-            or state["uploading"] or state["upload_error"]):
-        _stop_attachment(f"Cần đúng 1 ảnh đã tải xong, phát hiện {state['preview_count']} ảnh")
+def require_single_attachment(page, directory=None):
+    # The thumbnail can be replaced or become busy again as the prompt is typed.
+    deadline = time.monotonic() + 20
+    draft = None
+    while True:
+        check_stop_requested()
+        state = inspect(page)
+        if state["preview_count"] > 1 or state["attachment_count"] > 1:
+            _stop_attachment("Ô nhập có nhiều ảnh")
+        stop_on_unusual_activity(page)
+        if get_upload_quota_evidence(page):
+            _stop_attachment("ChatGPT báo giới hạn tải tệp, không gửi")
+        if state["preview_count"] == state["attachment_count"] == 1 and state["reason"] == "ready" and state.get("attachment_state") == "ready":
+            if draft is not None:
+                if editor(page).evaluate("el => el.value ?? el.innerText") != draft:
+                    _stop_attachment("Nội dung ô nhập thay đổi khi chờ ảnh")
+            return
+        if state["upload_error"]:
+            if directory is not None:
+                diagnostic(page, directory, 'attachment', 'failed')
+            raise PreviewLost("ChatGPT báo tải ảnh thất bại trước khi gửi lệnh chép")
+        if time.monotonic() >= deadline:
+            if directory is not None:
+                diagnostic(page, directory, 'attachment', state.get('attachment_state', state['reason']))
+            if state["reason"] == "ready" and not state["preview_count"]:
+                raise PreviewLost("Ảnh chưa hiển thị sau 20 giây trước khi gửi lệnh chép")
+            _stop_attachment(f"Ảnh chưa sẵn sàng: {state.get('attachment_state', state['reason'])}, "
+                             f"xem trước={state['preview_count']}, đã tải={state['attachment_count']}")
+        if draft is None and state["editable"]:
+            draft = editor(page).evaluate("el => el.value ?? el.innerText")
+        stop_on_unusual_activity(page)
+        page.wait_for_timeout(400)
+
+
+def prepare_and_translate(page, image, reset, upload_image, wait_attached, translate, prompt):
+    """Retry only a missing attachment before the first click, never a send."""
+    for attempt in range(2):
+        check_stop_requested()
+        reset(page)
+        if attempt:
+            _require_clean_chat(page, "")
+        upload_image(page, image)
+        try:
+            wait_attached(page, timeout=90)
+        except MissingPreview:
+            if attempt:
+                raise
+            _require_clean_chat(page, "")
+        else:
+            try:
+                return translate(page)
+            except PreviewLost:
+                if attempt:
+                    raise
+                _require_clean_chat(page, prompt, failed_preview=True)
+        print("↻ Chưa gửi lệnh chép. Thử tải ảnh lại một lần ở chat mới.")
+
+
+def _require_clean_chat(page, expected_text, failed_preview=False):
+    check_stop_requested()
+    stop_on_unusual_activity(page)
+    if get_upload_quota_evidence(page):
+        _stop_attachment("ChatGPT báo giới hạn tải tệp, không tự tải lại")
+    clean = page.evaluate(r"""([expected, failed]) => {
+        const {editor, state} = (PROBE)();
+        const empty = state.reason === 'ready' && !state.preview_count;
+        const broken = failed && state.preview_count === 1 && state.upload_error;
+        return location.pathname === '/' && editor && !state.uploading && !state.generating &&
+            (empty || broken) &&
+            !(document.querySelector('[data-message-author-role],[data-turn="user"],[data-turn="assistant"],[data-testid^="conversation-turn"]')) &&
+            (editor.value ?? editor.innerText ?? '').trim() === expected;
+    }""".replace("PROBE", PROBE), [expected_text, failed_preview])
+    if not clean:
+        _stop_attachment("Không xác nhận được chat trống để tải lại")
 
 
 def _try_upload_input(page, image, menu=None):
@@ -214,7 +400,7 @@ def _try_upload_input(page, image, menu=None):
                 continue
             require_empty_composer(inspect(page))
             try:
-                element.set_input_files(str(image), timeout=2000)
+                element.set_input_files(str(image), timeout=FILE_TIMEOUT_MS)
                 print('✓ Upload qua input của composer hiện tại')
                 return True
             except PlaywrightTimeoutError as exc:
@@ -321,7 +507,11 @@ def _click_upload(page, element, image, *, keyboard=False):
     picker = chooser.value
     try:
         require_empty_composer(inspect(page))
-        picker.set_files(str(image), timeout=8000)
+        try:
+            picker.set_files(str(image), timeout=FILE_TIMEOUT_MS)
+        except PlaywrightTimeoutError:
+            print("⚠ Hết thời gian chọn tệp, chờ kiểm tra ảnh xem trước.")
+            return True
     finally:
         picker.element.dispose()
     print('✓ Upload qua nút đính kèm của composer hiện tại')
@@ -330,6 +520,12 @@ def _click_upload(page, element, image, *, keyboard=False):
 
 def upload(page, image, timeout=20):
     """Resolve related inputs or open the current composer's local file picker."""
+    if os.environ.get("BATCH_BOOK_ID") in ("book-3", "book-4"):
+        from books3_upload_receipt import UploadReceipt
+        previous = vars(page).pop('_book3_receipt', None)
+        if previous is not None:
+            previous.close()
+        page._book3_receipt = UploadReceipt(page, Path(image))
     deadline = time.monotonic() + timeout
     trigger = before = None
     trigger_attempts = menu_attempts = 0
@@ -404,10 +600,13 @@ def upload(page, image, timeout=20):
 
 def diagnostic(page, directory, phase, reason):
     try:
-        state = inspect(page)
+        state = (page.evaluate('(' + PROBE + ')(true).state')
+                 if phase == 'attachment' else inspect(page))
     except Exception:
         state = {'reason': 'probe_failed'}
-    payload = {'version': 2, 'phase': phase, 'reason': reason, 'composer': state}
+    payload = {'version': 3, 'phase': phase, 'reason': reason, 'composer': state}
+    if phase == 'attachment' and vars(page).get('_book3_receipt') is not None:
+        payload['receipt'] = page._book3_receipt.flags()
     if phase == 'upload':
         try:
             # Structural flags only: enough to distinguish portal/menu/camera

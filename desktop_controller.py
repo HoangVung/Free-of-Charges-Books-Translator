@@ -19,6 +19,7 @@ from pathlib import Path
 
 from batch_delays import DELAY_PREFIX
 from worker_control import STOP_FILE_ENV
+from profile_identity import IDENTITY_PROMPT
 
 BATCH_RESULT_PREFIX = "__BATCH_RESULT__="
 ACCOUNT_EVENT_PREFIX = "__ACCOUNT_EVENT__="
@@ -235,11 +236,20 @@ class DesktopController:
             if value.isascii() and value.isdigit() and len(value) <= 5:
                 self._emit("delay_tick", seconds=int(value))
                 return
-        if text.startswith(ACCOUNT_EVENT_PREFIX):
+        # Older login workers emitted input(prompt) and the event on one line.
+        # Only accept this precise prefix, never search arbitrary log text.
+        joined = (self.state.current_run_mode == "login"
+                  and text.startswith(IDENTITY_PROMPT + ACCOUNT_EVENT_PREFIX))
+        if joined or text.startswith(ACCOUNT_EVENT_PREFIX):
             try:
-                event = json.loads(text[len(ACCOUNT_EVENT_PREFIX):].strip())
+                marker = text[len(IDENTITY_PROMPT):] if joined else text
+                event = json.loads(marker[len(ACCOUNT_EVENT_PREFIX):].strip())
                 if not isinstance(event, dict):
                     raise ValueError("Account event is not an object")
+                if joined:
+                    if event.get("event") != "account_identity_checked":
+                        raise ValueError("Unexpected event after login prompt")
+                    self.append_log(IDENTITY_PROMPT.rstrip() + "\n")
                 self._emit("account_event", event=event)
                 return
             except (json.JSONDecodeError, ValueError, TypeError):

@@ -16,6 +16,7 @@ from desktop_controller import ProcessLaunch
 
 
 FORM_KEYS = {
+    "expected_workspace", "workspace_account_id",
     "image_folder",
     "download_folder",
     "profile_dir",
@@ -24,6 +25,7 @@ FORM_KEYS = {
     "auto_next_enabled",
     "auto_next_delay_minutes",
     *DELAY_DEFAULTS,
+    "browser_channel",
     "auto_account_fallback_enabled",
     "fixed_canvas_enabled",
     "fixed_canvas_reference",
@@ -72,6 +74,7 @@ def make_default_settings(data_dir: Path) -> dict[str, Any]:
             "profile_dir": str(data_dir / "chatgpt_auto_profile"),
         }],
         "active_chatgpt_account_id": "default",
+        "browser_channel": "bundled",
         "auto_account_fallback_enabled": True,
         "fixed_canvas_enabled": False,
         "fixed_canvas_reference": "",
@@ -91,6 +94,7 @@ def make_default_settings(data_dir: Path) -> dict[str, Any]:
 def copy_default_settings(defaults: Mapping[str, Any]) -> dict[str, Any]:
     return {
         **defaults,
+        "browser_channel": "bundled",
         "gemini_accounts": [dict(account) for account in defaults.get("gemini_accounts", [])],
         "chatgpt_accounts": [dict(account) for account in defaults["chatgpt_accounts"]],
     }
@@ -104,6 +108,7 @@ def load_settings(path: Path, defaults: Mapping[str, Any]) -> dict[str, Any]:
                 raise ValueError("settings root must be an object")
             saved.pop("ui_style", None)
             settings = {**copy_default_settings(defaults), **saved}
+            settings["browser_channel"] = "bundled"  # migrate legacy per-book choice
             if "chatgpt_accounts" not in saved:
                 settings["chatgpt_accounts"] = []
             if "active_chatgpt_account_id" not in saved:
@@ -123,7 +128,7 @@ def save_settings(path: Path, settings: Mapping[str, Any]) -> None:
     handle, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".part", dir=path.parent)
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
-            json.dump(dict(settings), stream, ensure_ascii=False, indent=2)
+            json.dump({**dict(settings), "browser_channel": "bundled"}, stream, ensure_ascii=False, indent=2)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name, path)
@@ -180,7 +185,22 @@ def _account_list(settings, key):
             folded = name.casefold()
             if not account_id or not profile_dir or account_id in seen_ids or folded in seen_names:
                 continue
-            accounts.append({"id": account_id, "name": name, "profile_dir": profile_dir})
+            account = {"id": account_id, "name": name, "profile_dir": profile_dir}
+            if key == "chatgpt_accounts":
+                expected = raw.get("expected_workspace", "")
+                if expected not in ("", "Personal", "Business"):
+                    raise ValueError("Invalid expected_workspace")
+                if expected:
+                    account["expected_workspace"] = expected
+                if (raw.get("verified_profile_dir") == profile_dir and
+                        raw.get("verified_workspace_type") in ("Personal", "Business")):
+                    account["verified_workspace_type"] = raw["verified_workspace_type"]
+            # Identity is last verified only for the same profile path.
+            if raw.get("verified_profile_dir") == profile_dir:
+                for field in ("verified_email", "verified_workspace", "verified_at", "verified_profile_dir"):
+                    if isinstance(raw.get(field), str) and len(raw[field]) <= 32768:
+                        account[field] = raw[field]
+            accounts.append(account)
             seen_ids.add(account_id)
             seen_names.add(folded)
 
@@ -272,6 +292,11 @@ def apply_form_settings(current: dict[str, Any], payload: Any, data_dir: Path) -
         raise ValueError("language must be vi or en")
 
     updated = {**deepcopy(current), **payload}
+    expected = updated.pop("expected_workspace", None)
+    bound_id = updated.pop("workspace_account_id", None)
+    if expected is not None and (updated["service"] != "chatgpt" or expected not in ("", "Personal", "Business")):
+        raise ValueError("Invalid expected_workspace")
+    updated["browser_channel"] = "bundled"  # compatibility with old UI payloads
     reference = validate_fixed_canvas_reference(updated.get("fixed_canvas_reference", ""))
     if (source_identity(current.get("image_folder")) != source_identity(updated.get("image_folder"))
             and reference == current.get("fixed_canvas_reference", "")):
@@ -282,6 +307,13 @@ def apply_form_settings(current: dict[str, Any], payload: Any, data_dir: Path) -
     profile = str(payload.get("profile_dir", "")).strip()
     if updated["service"] == "chatgpt":
         account = get_active_chatgpt_account(updated, data_dir)
+        if expected is not None:
+            if bound_id != account["id"]:
+                raise ValueError("Workspace selection belongs to another account")
+            if expected:
+                account["expected_workspace"] = expected
+            else:
+                account.pop("expected_workspace", None)
         if profile:
             account["profile_dir"] = profile
         updated["profile_dir"] = account["profile_dir"]
@@ -291,6 +323,12 @@ def apply_form_settings(current: dict[str, Any], payload: Any, data_dir: Path) -
             active["profile_dir"] = profile
             updated["gemini_profile_dir"] = profile
         updated["profile_dir"] = updated["gemini_profile_dir"]
+    for key in ("gemini_accounts", "chatgpt_accounts"):
+        for account in updated.get(key, []):
+            if account.get("verified_profile_dir") != account.get("profile_dir"):
+                for field in ("verified_email", "verified_workspace", "verified_at", "verified_profile_dir"):
+                    account.pop(field, None)
+                account.pop("verified_workspace_type", None)
     validate_profiles(updated)
     return updated
 
@@ -322,8 +360,10 @@ def build_process_launch(
     settings_file: Path | None = None,
     session_id: str = "book-1",
 ) -> ProcessLaunch:
-    if mode not in {"main", "retry", "force", "login"}:
+    if mode not in {"main", "retry", "force", "login", "download_only"}:
         raise ValueError("unsupported run mode")
+    if mode == "download_only" and settings.get("service") != "gemini":
+        raise ValueError("Gemini only")
     app_dir = Path(app_dir or get_app_dir())
     executable = executable or sys.executable
     frozen = bool(getattr(sys, "frozen", False)) if frozen is None else frozen
@@ -376,8 +416,9 @@ def build_process_launch(
         "PYTHONUNBUFFERED": "1",
     })
     browser_path = app_dir / "ms-playwright"
-    if frozen or browser_path.exists():
-        env["PLAYWRIGHT_BROWSERS_PATH"] = str(browser_path)
+    # Use the repository's installed browser; if it is missing, Playwright
+    # reports that installation is required instead of selecting system Chrome.
+    env["PLAYWRIGHT_BROWSERS_PATH"] = str(browser_path)
     if os_name == "nt":
         python_dir = Path(executable).resolve().parent
         dll_dirs = [app_dir, python_dir, python_dir / "DLLs"]
