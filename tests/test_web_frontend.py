@@ -56,6 +56,62 @@ class WebFrontendTests(unittest.TestCase):
         cls.ui_server.server_close()
         cls.ui_thread.join(timeout=5)
 
+    def test_manual_identity_ui_persists_through_real_settings(self):
+        from tempfile import TemporaryDirectory
+        from desktop.runtime import make_default_settings, apply_form_settings, save_settings, load_settings
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = make_default_settings(root)
+            settings["service"] = "chatgpt"
+            controller = {"running": False, "progress_done": 0, "progress_total": 0,
+                          "manual_action_required": False, "log_history": "", "sequence": 0,
+                          "status": {"key": "ready", "params": {}}}
+            initial = {"settings": settings, "controller": controller, "localization": WEB_TEXT,
+                       "capabilities": {"webview_backend": "fake-webview2"}}
+            state = {"settings": settings}
+            def persist(payload):
+                try:
+                    state["settings"] = apply_form_settings(state["settings"], payload, root)
+                    save_settings(root / "settings.json", state["settings"])
+                    return {"ok": True, "data": {"settings": state["settings"]}}
+                except (ValueError, TypeError) as exc:
+                    return {"ok": False, "error": str(exc)}
+            page = self.browser.new_page()
+            try:
+                page.expose_function("testPersist", persist)
+                page.add_init_script("""
+                  const initial = JSON.parse(%s);
+                  window.pywebview = {api:{
+                    get_initial_state: () => Promise.resolve({ok:true,data:initial}),
+                    save_settings: payload => window.testPersist(payload)
+                  }};
+                """ % json.dumps(json.dumps(initial)))
+                page.goto(self.ui_url)
+                page.wait_for_function("state.initialized")
+                page.locator("#identity-mode").select_option("manual")
+                page.locator("#declared-email").fill("sample@example.invalid")
+                page.locator("#expected-workspace").select_option("Business")
+                self.assertIn("chưa xác minh tự động", page.locator("#account-identity-status").text_content())
+                page.locator("#save").click()
+                page.wait_for_function("!state.draft")
+                saved = load_settings(root / "settings.json", make_default_settings(root))
+                account = saved["chatgpt_accounts"][0]
+                self.assertEqual(account["declared_email"], "sample@example.invalid")
+                self.assertEqual(account["declared_workspace"], "Business")
+                self.assertNotIn("verified_email", account)
+                self.assertIn("nhập tay", page.locator("#account-email").text_content())
+                self.assertEqual(page.locator("#identity-mode").input_value(), "manual")
+                # Changing the profile invalidates the prior declaration, even if
+                # the old form values are submitted as part of the same save.
+                page.locator("#profile-folder").fill(str(root / "another-profile"))
+                page.locator("#save").click()
+                page.wait_for_function("!state.draft")
+                saved = load_settings(root / "settings.json", make_default_settings(root))
+                self.assertNotIn("declared_email", saved["chatgpt_accounts"][0])
+                self.assertEqual(page.locator("#identity-mode").input_value(), "auto")
+            finally:
+                page.close()
+
     def test_initial_render_events_and_main_command_use_fake_bridge(self):
         page = self.browser.new_page()
         initial = {

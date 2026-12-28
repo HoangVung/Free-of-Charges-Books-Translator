@@ -128,6 +128,17 @@
                 <option value="Business">Business</option>
               </select>
             </label>
+            <label class="field hidden" id="identity-mode-field">
+              <span data-i18n="identity_mode">Identity information</span>
+              <select id="identity-mode">
+                <option value="auto" data-i18n="identity_auto">Automatic menu inspection</option>
+                <option value="manual" data-i18n="identity_manual">Enter manually (not verified)</option>
+              </select>
+            </label>
+            <label class="field hidden" id="declared-email-field">
+              <span data-i18n="declared_email">Email declared for this profile</span>
+              <input id="declared-email" type="email" autocomplete="off" maxlength="254" />
+            </label>
             <p id="account-identity-status" class="account-identity-status" aria-live="polite"></p>
             <div class="account-actions"><button id="account-add" type="button" data-i18n="add">Add</button><button id="account-rename" type="button" data-i18n="rename">Rename</button><button id="account-login" class="button secondary" type="button" data-i18n="login">Sign in</button><button id="account-remove" class="button danger ghost-danger" type="button" data-i18n="remove">Remove</button></div>
           </section>

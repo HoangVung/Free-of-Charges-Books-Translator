@@ -38,6 +38,63 @@ class Settings(unittest.TestCase):
             for worker in (standard, books):
                 self.assertEqual(worker.normalize_chatgpt_accounts([ACCOUNT])[0], ACCOUNT)
 
+    def test_manual_declaration_is_profile_bound_and_not_verification(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)
+            settings = make_default_settings(path)
+            row = settings["chatgpt_accounts"][0]
+            payload = dict(workspace_account_id=row["id"], expected_workspace="Business",
+                           identity_mode="manual", declared_email="Sample@Example.invalid")
+            updated = apply_form_settings(settings, payload, path)
+            account = updated["chatgpt_accounts"][0]
+            self.assertEqual(account["declared_email"], "sample@example.invalid")
+            self.assertEqual(account["declared_profile_dir"], row["profile_dir"])
+            self.assertEqual(account["declared_workspace"], "Business")
+            self.assertNotIn("verified_email", account)
+            self.assertTrue(guard.pinned(updated))
+            self.assertEqual(standard.normalize_chatgpt_accounts([account])[0], account)
+            self.assertEqual(books.normalize_chatgpt_accounts([account])[0], account)
+            snapshot = json.loads(write_launch_snapshot(updated, path).read_text(encoding="utf8"))
+            self.assertEqual(snapshot["chatgpt_accounts"][0], account)
+            for wrong in (dict(workspace_account_id="other"),
+                          dict(declared_email="not-an-email"), dict(expected_workspace=""),
+                          dict(service="gemini"), dict(identity_mode="unknown")):
+                with self.assertRaises(ValueError):
+                    apply_form_settings(settings, {**payload, **wrong}, path)
+            changed = apply_form_settings(updated, {**payload, "profile_dir": str(path / "other")}, path)
+            self.assertNotIn("declared_email", changed["chatgpt_accounts"][0])
+            self.assertNotIn("identity_mode", changed["chatgpt_accounts"][0])
+            auto = apply_form_settings(updated, {**payload, "identity_mode": "auto", "declared_email": ""}, path)
+            self.assertNotIn("declared_email", auto["chatgpt_accounts"][0])
+            self.assertTrue(guard.pinned(auto))
+
+    def test_manual_login_keeps_auth_and_security_without_forging_identity(self):
+        from profile_identity import inspect_login
+        account = dict(id="one", profile_dir="test", expected_workspace="Business",
+                       declared_workspace="Business", declared_profile_dir="test",
+                       declared_email="sample@example.invalid", identity_mode="manual")
+        page = Mock()
+        wait = Mock()
+        emit = Mock()
+        with patch("profile_identity._chatgpt_login_identity") as menu, \
+                patch("response_reader.stop_on_unusual_activity") as security:
+            ready = Mock(return_value=True)
+            self.assertIs(inspect_login(page, "chatgpt", wait, ready, emit, "one", "test",
+                                        accounts=[account]), page)
+            menu.assert_not_called()
+            emit.assert_not_called()
+            ready.assert_called_once_with(page, service="chatgpt", timeout=90)
+            security.assert_called_once_with(page)
+            self.assertIsNone(inspect_login(page, "chatgpt", wait, Mock(return_value=False), emit,
+                                            "one", "test", accounts=[account]))
+            security.side_effect = WorkerStopRequested("security")
+            with self.assertRaises(WorkerStopRequested):
+                inspect_login(page, "chatgpt", wait, ready, emit, "one", "test", accounts=[account])
+            self.assertIsNone(inspect_login(page, "chatgpt", wait, ready, emit, "one", "test",
+                                            accounts=[dict(account, declared_profile_dir="wrong")]))
+            menu.assert_not_called()
+            emit.assert_not_called()
+
     def test_unset_no_menu(self):
         page = Mock()
         guard.check(page, {}, "", Mock(), Mock())
