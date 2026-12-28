@@ -123,7 +123,9 @@ Phân biệt ba lớp để không nâng một kết quả thử nghiệm thành
 - **Tài liệu chuyên sâu:** [JOB_COMPLETION.md](../JOB_COMPLETION.md) cho hợp đồng job; [BOOK_LAYOUT.md](../BOOK_LAYOUT.md) cho QC; [docs/](./) chứa cả kế hoạch và nhật ký kiểm chứng cũ, không dùng chúng thay cho code khi mâu thuẫn. Sau mỗi thay đổi runtime đáng kể, sửa đặc tả và test cùng PR với thay đổi đó.
 
 ### Kiểm tra hồ sơ tài khoản (nhánh thử nghiệm)
-Nút Đăng nhập của mỗi hồ sơ mở trình duyệt thường theo cấu hình đã chọn, giữ cửa sổ đến khi người dùng bấm Tiếp tục hoặc Dừng. Người dùng mở menu ảnh đại diện để kiểm tra email và workspace ChatGPT. Ứng dụng chỉ lưu email/workspace nếu đọc được từ điều khiển tài khoản đang hiển thị; nếu không xác minh thì ghi chưa xác minh, không suy ra từ tên gợi nhớ. Dữ liệu xác minh lần cuối gắn riêng với ID và đường dẫn profile cục bộ; thay đường dẫn sẽ xóa kết quả cũ. Luồng đăng nhập tự động trong quá trình dịch không đổi, không gửi prompt trong chế độ kiểm tra tài khoản.
+Khi chạy batch ChatGPT, cả bốn sách dùng phiên đăng nhập của profile đã chọn. Worker không mở menu tài khoản hay đối chiếu email và workspace trước khi tải ảnh lên hoặc gửi lệnh. Trạng thái “Chưa xác minh” không chặn batch. Nếu profile đang ở workspace khác với cấu hình, batch vẫn dùng workspace đang mở. Khi phiên hết hạn hoặc ChatGPT yêu cầu xác minh bảo mật, ứng dụng vẫn dừng để người dùng xử lý.
+
+Nút **Đăng nhập** cho phép kiểm tra riêng email và workspace mà không gửi lệnh dịch. Ứng dụng chỉ lưu thông tin đọc được từ menu tài khoản đang hiển thị. Kết quả gắn với ID và đường dẫn profile cục bộ. Đổi đường dẫn sẽ xóa kết quả cũ.
 
 ### Trình duyệt duy nhất
 Ứng dụng chỉ sử dụng Chromium do Playwright cài trong thư mục ms-playwright của repo/bản đóng gói, không còn lựa chọn Chrome Stable của Windows. Giá trị browser_channel=chrome từ phiên bản cũ được chuẩn hóa thành bundled khi đọc/lưu; worker cũng bỏ qua lựa chọn cũ, giữ nguyên đường dẫn hồ sơ. Thiếu Chromium thì báo cần cài bản đi kèm, không tự chuyển sang Chrome của máy. Tên Chrome for Testing là nhãn trình duyệt Playwright, không thay đổi hoặc che nhãn này.

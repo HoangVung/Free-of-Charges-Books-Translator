@@ -43,25 +43,33 @@ class Settings(unittest.TestCase):
         guard.check(page, {}, "", Mock(), Mock())
         self.assertFalse(page.mock_calls)
 
-    def test_block_submit_in_both_workers(self):
+    def test_batch_uses_signed_in_profile_without_menu_in_both_workers(self):
+        unverified = dict(id="one", profile_dir="test", expected_workspace="Business")
         for worker in (standard, books):
-            page = Mock(url="https://chatgpt.com/")
-            wait = Mock(side_effect=WorkerStopRequested)
-            click = Mock()
-            with self.subTest(worker=worker.__name__), patch.multiple(worker,
-                    **({"wait_send_ready":Mock(return_value=True)} if worker is books else {}),
-                    SERVICE="chatgpt", CFG=CFG, PROFILE_DIR="test", wait_for_continue=wait,
-                    stop_on_unusual_activity=Mock(), sleep=Mock(), wait_if_cloudflare=Mock(),
-                    wait_prompt_ready=Mock(return_value=True), safe_click_prompt=Mock(),
-                    clear_prompt_box=Mock(), fill_prompt_box=Mock(), click_send_button=click,
-                    get_prompt_text=Mock(return_value="draft")), patch.object(guard, "_read",
-                    return_value=("sample@example.invalid","Personal","Personal")):
-                with self.assertRaises(WorkerStopRequested):
-                    worker.upload_image(page, "a.jpg")
-                with self.assertRaises(WorkerStopRequested):
-                    worker.send_prompt(page,"draft",max_send_attempts=1)
-                self.assertEqual(wait.call_count, 2)
-                click.assert_not_called()
+            for account in (unverified, ACCOUNT):
+                with self.subTest(worker=worker.__name__, verified=bool(account.get("verified_email"))):
+                    self._check_batch(worker, account)
+
+    def _check_batch(self, worker, account):
+        cfg = dict(CFG, chatgpt_accounts=[account])
+        page = Mock(url="https://chatgpt.com/")
+        wait = Mock(side_effect=WorkerStopRequested)
+        click = Mock(return_value=True)
+        with patch.multiple(worker,
+                **({"prepare_send_button":Mock()} if worker is books else {}),
+                SERVICE="chatgpt", CFG=cfg, PROFILE_DIR="test", wait_for_continue=wait,
+                stop_on_unusual_activity=Mock(), sleep=Mock(), wait_if_cloudflare=Mock(),
+                wait_prompt_ready=Mock(return_value=True), safe_click_prompt=Mock(),
+                clear_prompt_box=Mock(), fill_prompt_box=Mock(), click_send_button=click,
+                verify_prompt_sent=Mock(return_value=True),
+                get_prompt_text=Mock(return_value="draft")), patch.object(guard, "check") as check, \
+                patch.object(worker.composer, "upload") as upload:
+            worker.upload_image(page, "a.jpg", service="chatgpt")
+            worker.send_prompt(page,"draft",max_send_attempts=1)
+            upload.assert_called_once_with(page, "a.jpg")
+            click.assert_called_once_with(page)
+            check.assert_not_called()
+            wait.assert_not_called()
 
 
 class WorkspaceDOM(unittest.TestCase):

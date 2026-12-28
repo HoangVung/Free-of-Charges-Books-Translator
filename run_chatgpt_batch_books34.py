@@ -778,7 +778,6 @@ def upload_image(page, img, service=SERVICE):
         raise Exception("Không tìm thấy nút 'Tải tệp lên' để gửi ảnh lên Gemini")
     else:
         wait_if_cloudflare(page)
-        workspace_guard.check(page, CFG, PROFILE_DIR, wait_for_continue, stop_on_unusual_activity)
         try:
             composer.upload(page, img)
         except composer.UploadQuotaError as exc:
@@ -1068,8 +1067,6 @@ def send_prompt(page, text, max_send_attempts=4, *, image_baseline=None):
             # A click can dispatch before Playwright reports a timeout.
             if SERVICE == "chatgpt":
                 stop_on_unusual_activity(page)
-                workspace_guard.check(page, CFG, PROFILE_DIR, wait_for_continue, stop_on_unusual_activity,
-                                      draft=lambda: get_prompt_text(page), expected_text=text)
                 if text == PROMPT_CHEP_LAI:
                     composer.require_single_attachment(page, DOWNLOAD_FOLDER)
             action_attempted = True
