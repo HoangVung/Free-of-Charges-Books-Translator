@@ -1,0 +1,801 @@
+"""Offline Gemini recovery contract. No browser, remote requests or persistent profile."""
+import csv
+import os
+import tempfile
+import unittest
+from contextlib import ExitStack, nullcontext
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from PIL import Image
+
+import gemini_web as g
+import run_chatgpt_batch as worker
+from worker_control import WorkerStopRequested
+
+P1, P2, P3 = worker.PROMPT_CHEP_LAI, worker.PROMPT_DICH, g.IMAGE_PROMPT
+FIRST, SECOND = '1_001.png', '2_002.png'
+FULL = {'one': (192, 124), 'two': (256, 150), 'old': (90, 90)}
+
+
+def png(size):
+    buf = BytesIO()
+    Image.new('RGB', size, (25, 66, 173)).save(buf, 'PNG')
+    return buf.getvalue()
+
+
+class View:
+    """Live locator over ordered query/response records; no Gemini DOM selectors tested."""
+    def __init__(self, rows):
+        self.rows = rows
+
+    def count(self):
+        return len(self.rows())
+
+    def all_inner_texts(self):
+        return [r['text'] for r in self.rows()]
+
+    def all(self):
+        return [View(lambda r=r: [r]) for r in self.rows()]
+
+    def nth(self, i):
+        return View(lambda: [self.rows()[i]])
+
+    first = property(lambda self: self.nth(0))
+    last = property(lambda self: self.nth(-1))
+
+    def inner_text(self, **kw):
+        return self.all_inner_texts()[0]
+
+    def get_attribute(self, name):
+        return self.rows()[0].get(name)
+
+    def screenshot(self, **kw):
+        raise OSError("offline fake has no rendered pixels")
+
+    def locator(self, selector):
+        if selector.startswith('img[alt'):
+            return View(lambda: [r for r in self.rows() if r.get('alt')])
+        if selector == 'img:visible':
+            return View(lambda: [{'src': s} for r in self.rows() for s in r['images']])
+        raise AssertionError(selector)
+
+    def evaluate_all(self, expr, *args):
+        if 'findIndex' in expr:
+            return [r['src'] for r in self.rows()].index(args[0])
+        if 'cloneNode' in expr:
+            return self.all_inner_texts()
+        if 'currentSrc' in expr:
+            return [r['src'] for r in self.rows()]
+        if 'matches(' in expr:
+            return [r['query'] for r in self.rows()]
+        raise AssertionError(expr)
+
+    def evaluate(self, expr, **kw):
+        assert 'currentSrc' in expr
+        return self.rows()[0]['src']
+
+
+class Chat:
+    def __init__(self):
+        self.sent, self.loads, self.saved, self.opened = [], [], [], []
+        self.editor = MagicMock()
+        self.editor.count.return_value = 1
+        self.editor.inner_text.side_effect = lambda **kw: self.draft
+        self.editor.fill.side_effect = lambda text, **kw: setattr(self, 'draft', text)
+        self.editor.press_sequentially.side_effect = lambda text, **kw: setattr(self, 'draft', self.draft + text)
+        self.editor.evaluate.side_effect = lambda expr, *a: not self.draft
+        self.send = MagicMock()
+        self.send.count.return_value = 1
+        self.send.get_attribute.return_value = None
+        self.send.click.side_effect = self.click
+        self.after = self.on_reload = self.on_trial = None
+        self.reset()
+
+    def reset(self):
+        self.url, self.rows, self.draft = g.URL, [], ''
+        self.source, self.attached, self.busy, self.alert = '', 0, False, ''
+
+    def upload(self, source):
+        self.source, self.attached = Path(source).name, 1
+        self.opened.append(self.source)
+
+    def add(self, prompt, text='', *images):
+        if not self.rows:
+            self.url = g.URL + '/' + self.source.split('_')[0]
+        if prompt is not None:
+            self.rows.append(dict(query=True, text=prompt, images=[], alt=self.source if not self.rows else None, src='source:'+self.source if not self.rows else None))
+        self.rows.append(dict(query=False, text=text, images=list(images)))
+
+    def click(self, trial=False, **kw):
+        if trial:
+            if self.on_trial:
+                self.on_trial()
+            return
+        prompt, self.draft, self.attached = self.draft, '', 0
+        self.sent.append((self.source, prompt))
+        if self.after and self.after(prompt):
+            return
+        if prompt == P3:
+            self.add(prompt, '', 'one' if self.source == FIRST else 'two')
+        else:
+            self.add(prompt, 'Garden' if prompt == P1 else 'Khu vườn')
+
+    def goto(self, url, **kw):
+        assert url == self.url
+        self.loads.append(url)
+        if self.on_reload:
+            self.on_reload()
+
+    def bring_to_front(self):
+        pass
+
+    def evaluate(self, expr):
+        assert expr == 'document.hasFocus()'
+        return True
+
+    def get_by_role(self, role):
+        assert role == 'dialog'
+        no_dialog = MagicMock()
+        no_dialog.filter.return_value.count.return_value = 0
+        return no_dialog
+
+    def is_closed(self):
+        return False
+
+    def locator(self, selector):
+        if selector == g.EDITOR:
+            return self.editor
+        if selector == g.QUERY:
+            return View(lambda: [r for r in self.rows if r['query']])
+        if selector == g.TURN:
+            return View(lambda: [r for r in self.rows if not r['query']])
+        if selector == f'{g.QUERY}, {g.TURN}':
+            return View(lambda: self.rows)
+        if selector == 'img':
+            return View(lambda: [{'src': s} for r in self.rows for s in r['images']])
+        if selector == g.BUSY:
+            return View(lambda: [{}] * int(self.busy))
+        if selector == g.PROMPT_INPUT:
+            return View(lambda: [{}])
+        if selector.startswith('[role=alert]'):
+            return View(lambda: [{'text': self.alert}] if self.alert else [])
+        raise AssertionError(selector)
+
+    def latest(self):
+        i = max(i for i, r in enumerate(self.rows) if r['query'])
+        return View(lambda: self.rows[i+1:])
+
+    def expect_download(self, **kw):
+        def save(path):
+            self.saved.append(self.selected)
+            Path(path).write_bytes(png(FULL[self.selected]) if self.selected in FULL else b'invalid')
+        event = MagicMock()
+        event.value.save_as.side_effect = save
+        return nullcontext(event)
+
+    def action(self, turn, target):
+        return MagicMock(click=lambda **kw: setattr(self, 'selected', target.get_attribute('src')))
+
+
+class Recovery(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.out = root / 'out'
+        self.csv = self.out / 'progress.csv'
+        self.dest = self.out / '00001_00001VN.png'
+        for name in [FIRST, SECOND]:
+            (root / name).write_bytes(png((120, 150)))
+        self.chat = c = Chat()
+        self.stop = root / 'stop'
+        stack.enter_context(patch.dict(os.environ, {g.STOP_FILE_ENV: str(self.stop)}))
+        self.clock = 0
+
+        def advance(t):
+            self.clock += t
+        submit = g.submit
+        self.wait = MagicMock(side_effect=AssertionError('unexpected prompt to continue'))
+        stack.enter_context(patch.multiple(g, time=MagicMock(monotonic=lambda: self.clock),
+            sleep=advance, CONFIRM_SECONDS=.6, has_signin_control=lambda page: False,
+            new_chat=lambda page: page.reset(), upload=lambda page, src: page.upload(src),
+            wait_attached=lambda page: True, attachment_count=lambda page: page.attached,
+            _draft_attachment_evidence=lambda page: ("preview:"+page.source, page.source) if page.attached==1 else None,
+            _verified_local_preview=lambda page, local, filename: (None, "offline_fake_no_preview_bytes"),
+            check_usage=MagicMock(), wait_for_continue=self.wait,
+            latest_responses=lambda page: page.latest(),
+            candidates=lambda view: [s for r in view.rows() for s in r['images']],
+            _send_button=lambda page, editor: page.send,
+            _full_size_action=lambda page, turn, target: page.action(turn, target),
+            submit=lambda *a, **kw: submit(*a, **dict(kw, stable=.1, timeout=12))))
+        self.result = MagicMock()
+        stack.enter_context(patch.multiple(worker, SERVICE='gemini', IMAGE_FOLDER=str(root),
+            DOWNLOAD_FOLDER=str(self.out), PROGRESS_FILE=str(self.csv), PROFILE_DIR=str(root/'profile'),
+            START_FROM='', RUN_MODE='main', BATCH_SIZE=2, CFG=dict(after_translation_seconds=0,
+            after_transcription_seconds=0, between_images_seconds=0), sync_playwright=MagicMock(),
+            launch_persistent_context=MagicMock(return_value=MagicMock(pages=[c])),
+            minimize_own_browser=MagicMock(), login_if_needed=lambda page: page,
+            emit_account_event=MagicMock(), emit_batch_result=self.result))
+        self.prepare = lambda: g.prepare_image(c, root / FIRST)
+
+    def history(self):
+        self.chat.add(P1, 'Garden')
+        self.chat.add(P2, 'Khu vườn')
+
+    def verify_batch(self, prompts):
+        code = worker.main()
+        c = self.chat
+        self.assertEqual([p for name, p in c.sent if name == FIRST], prompts)
+        self.assertEqual(code, 0, self.result.call_args.args[0].get('waiting_reason'))
+        self.assertEqual(self.result.call_args.args[0]['job']['state'], 'complete')
+        self.assertEqual(c.opened, [FIRST, SECOND])
+        self.assertEqual(c.saved, ['one', 'two'])
+        self.assertEqual([p for name, p in c.sent if name == SECOND], [P1, P2, P3])
+        with self.csv.open(encoding='utf-8-sig') as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual([(r['file'], r['status']) for r in rows], [(FIRST, 'done'), (SECOND, 'done')])
+        for i, key in enumerate(('one', 'two'), 1):
+            path = self.out / f'{i:05d}_{i:05d}VN.png'
+            with Image.open(path) as im:
+                self.assertEqual((im.format, im.size), ('PNG', FULL[key]))
+                im.verify()
+        self.assertEqual(worker.main(), 0)
+        self.assertEqual(c.opened, [FIRST, SECOND])
+
+    def intervene(self, callback):
+        self.chat.after = lambda p: self.chat.source == FIRST and p == P1
+        self.wait.side_effect = lambda _: callback()
+
+    def test_normal(self):
+        self.verify_batch([P1, P2, P3])
+
+    def test_continue_after_copy(self):
+        self.intervene(lambda: self.chat.add(P1, 'Garden'))
+        self.verify_batch([P1, P2, P3])
+        self.wait.assert_called_once()
+
+    def test_continue_after_translation(self):
+        self.intervene(self.history)
+        self.verify_batch([P1, P3])
+        self.wait.assert_called_once()
+
+    def test_continue_after_image(self):
+        def done():
+            self.history()
+            self.chat.add('Tạo ảnh với bản dịch', '', 'one')
+        self.intervene(done)
+        self.verify_batch([P1])
+        self.wait.assert_called_once()
+
+    def test_manual_translation_during_delay(self):
+        def delay(cfg, key, sleep):
+            if self.chat.source == FIRST and key == 'after_transcription_seconds':
+                self.chat.add(P2, 'Khu vườn')
+        with patch.object(worker, 'pause_between_steps', delay):
+            self.verify_batch([P1, P3])
+
+    def test_manual_image_during_delay(self):
+        def delay(cfg, key, sleep):
+            if self.chat.source == FIRST and key == 'after_translation_seconds':
+                self.chat.add(P3, '', 'one')
+        with patch.object(worker, 'pause_between_steps', delay):
+            self.verify_batch([P1, P2])
+
+    def test_text_only_then_manual_image(self):
+        def after(prompt):
+            if self.chat.source == FIRST and prompt == P3:
+                self.chat.add(P3, 'I can only generate text')
+                self.chat.add(P3 + '.', '', 'one')
+                return True
+        self.chat.after = after
+        self.verify_batch([P1, P2, P3])
+
+    def test_multiple_response_blocks(self):
+        def after(prompt):
+            if self.chat.source == FIRST and prompt == P3:
+                self.chat.add(P3, 'Thinking')
+                self.chat.add(None, '', 'one')
+                self.chat.add(None, 'Finished')
+                return True
+        self.chat.after = after
+        self.verify_batch([P1, P2, P3])
+
+    def delayed_saved_image(self):
+        self.prepare()
+        self.history()
+        self.chat.add(P3, '', 'one')
+        self.chat._book_chat = self.chat.url
+        self.chat.on_reload = lambda: self.chat.rows[-1].update(images=[])
+
+    def test_saved_continue_only_observes(self):
+        self.delayed_saved_image()
+        self.wait.side_effect = lambda _: self.chat.rows[-1].update(images=['one'])
+        self.assertEqual(g._saved_image(self.chat, self.chat.url, P3), 'one')
+        self.wait.assert_called_once()
+        self.assertEqual(len(self.chat.loads), 2)
+        self.assertFalse(self.chat.sent)
+
+    def test_hold_before_reload_until_source_is_verified(self):
+        self.delayed_saved_image()
+        self.chat.on_reload = None
+        self.chat._capture_saved_result = MagicMock(return_value=None)
+        self.chat.rows[0]['alt'] = SECOND
+        def check(_):
+            self.assertEqual(self.chat.loads, [])
+            self.chat._capture_saved_result.assert_not_called()
+            self.chat.rows[0]['alt'] = FIRST
+        self.wait.side_effect = check
+        self.assertEqual(g._saved_image(self.chat, self.chat.url, P3), 'one')
+        self.wait.assert_called_once()
+        self.assertFalse(self.chat.sent)
+
+    def test_ambiguous_before_reload_changed_chat_never_downloads(self):
+        self.delayed_saved_image()
+        self.chat.rows[-1]['images']=['one','two']
+        self.chat._capture_saved_result = MagicMock(return_value=None)
+        self.wait.side_effect = lambda _: setattr(self.chat,'url',g.URL+'/other')
+        with self.assertRaises(g.Paused):
+            g._saved_image(self.chat, self.chat.url, P3)
+        self.wait.assert_called_once()
+        self.chat._capture_saved_result.assert_not_called()
+        self.assertFalse(self.chat.loads)
+        self.assertFalse(self.chat.sent)
+
+    def test_saved_continue_changed_chat_stops(self):
+        self.delayed_saved_image()
+        self.wait.side_effect = lambda _: setattr(self.chat, 'url', g.URL + '/other')
+        with self.assertRaises(g.Paused):
+            g._saved_image(self.chat, self.chat.url, P3)
+        self.wait.assert_called_once()
+        self.assertFalse(self.chat.sent)
+
+    def test_saved_manual_retry(self):
+        self.prepare()
+        self.history()
+        self.chat.add(P3, 'I can only generate text')
+        self.chat.add(P3, '', 'one')
+        self.assertEqual(g._saved_image(self.chat, self.chat.url, P3), 'one')
+
+    def test_wrong_source_before_reload(self):
+        self.prepare()
+        self.history()
+        self.chat.add(P3, '', 'one')
+        self.chat.rows[0]['alt'] = SECOND
+        with self.assertRaises(g.Paused):
+            g._saved_image(self.chat, self.chat.url, P3)
+
+    def test_source_changed_on_reload(self):
+        self.prepare()
+        self.history()
+        self.chat.add(P3, '', 'one')
+        self.chat.on_reload = lambda: self.chat.rows[0].update(alt=SECOND)
+        with self.assertRaises(g.Paused):
+            g._saved_image(self.chat, self.chat.url, P3)
+
+    def test_race_during_trial_click(self):
+        self.prepare()
+        g.submit(self.chat, P1, 'Chép', attached=True)
+        self.chat.on_trial = lambda: self.chat.add(P2, 'Khu vườn')
+        with self.assertRaises(g.Paused):
+            g.submit(self.chat, P2, 'Dịch')
+        self.assertEqual(self.chat.sent, [(FIRST, P1)])
+
+    def blocked(self, callback):
+        self.intervene(callback)
+        self.assertEqual(worker.main(), 5)
+        self.assertEqual(self.chat.sent, [(FIRST, P1)])
+        self.assertEqual(self.chat.saved, [])
+        self.assertEqual(self.chat.opened, [FIRST])
+        self.assertFalse(self.dest.exists())
+        self.assertEqual(worker.read_latest_status(), {})
+
+    def test_unrelated_turn(self):
+        self.blocked(lambda: (self.history(), self.chat.add('Other ' + P3, '', 'one')))
+
+    def test_missing_translation(self):
+        self.blocked(lambda: (self.chat.add(P1, 'Garden'), self.chat.add(P3, '', 'one')))
+
+    def test_two_images(self):
+        self.blocked(lambda: (self.history(), self.chat.add(P3, '', 'one', 'old')))
+
+    def test_previous_image(self):
+        self.blocked(lambda: (self.history(), self.chat.add(P3, '', 'old'), self.chat.add(P3, '', 'one')))
+
+    def test_changed_chat_between_steps(self):
+        self.prepare()
+        g.submit(self.chat, P1, 'Chép', attached=True)
+        self.chat.url = g.URL + '/other'
+        with self.assertRaises(g.Paused):
+            g.submit(self.chat, P2, 'Dịch')
+        self.assertEqual(self.chat.sent, [(FIRST, P1)])
+
+    def test_pending_translation(self):
+        def pending():
+            self.history()
+            self.chat.rows.pop()
+        self.blocked(pending)
+
+    def test_refusal(self):
+        self.blocked(lambda: (self.chat.add(P1, 'Garden'), self.chat.add(P2, 'Tôi không thể dịch')))
+
+    def test_unusual_activity_inside_manual_response(self):
+        self.blocked(lambda: (self.chat.add(P1, 'Garden'), self.chat.add(P2, 'Unusual activity detected')))
+
+    def test_confirmed_transcription_refusal_cannot_continue(self):
+        self.prepare()
+        self.chat.after = lambda prompt: (self.chat.add(prompt, 'I cannot transcribe this request') or True)
+        self.wait.side_effect = lambda _: None
+        with self.assertRaises(g.Paused):
+            g.submit(self.chat, P1, "Chép", attached=True)
+        self.assertEqual(self.chat.sent, [(FIRST, P1)])
+        self.assertFalse(self.dest.exists())
+
+    def test_manual_result_cannot_repeat_uploaded_source_url(self):
+        with patch.dict(FULL, {'source:' + FIRST: (120, 150)}):
+            self.blocked(lambda: (self.history(), self.chat.add(P3, '', 'source:' + FIRST)))
+
+    def test_matching_unsubmitted_draft_never_dispatched(self):
+        self.prepare()
+        g.submit(self.chat, P1, 'Chép', attached=True)
+        self.chat.draft = P2
+        self.wait.side_effect = EOFError()
+        with self.assertRaises(g.Paused):
+            g.submit(self.chat, P2, 'Dịch')
+        self.assertEqual(self.chat.sent, [(FIRST, P1)])
+        self.assertEqual(self.chat.draft, P2)
+        self.wait.assert_called_once()
+
+    def test_whitespace_only_pre_dispatch_is_empty(self):
+        self.prepare(); self.chat.draft = " \n\u00a0\t"
+        g.submit(self.chat, P1, "Copy", attached=True)
+        self.wait.assert_not_called()
+        self.assertEqual(self.chat.sent, [(FIRST, P1)])
+
+    def test_true_draft_holds_repeatedly_until_owner_clears(self):
+        self.prepare(); self.chat.draft = "owner draft"
+        seen=[]
+        def owner(_):
+            seen.append(self.chat.draft)
+            self.assertEqual(self.chat.sent, [])
+            self.chat.editor.fill.assert_not_called()
+            self.assertFalse(self.chat.is_closed())
+            if len(seen)==2:
+                self.chat.draft=""
+        self.wait.side_effect=owner
+        g.submit(self.chat,P1,"Copy",attached=True)
+        self.assertEqual(seen,["owner draft","owner draft"])
+        self.assertEqual(self.chat.sent,[(FIRST,P1)])
+
+    def test_conflicting_source_change_remains_held(self):
+        self.prepare(); self.chat.draft="owner draft"
+        calls=[]
+        def owner(_):
+            calls.append(1)
+            if len(calls)==1:
+                self.chat.source=SECOND; self.chat.draft=""
+            else:
+                self.stop.touch()
+        self.wait.side_effect=owner
+        with self.assertRaises(WorkerStopRequested):
+            g.submit(self.chat,P1,"Copy",attached=True)
+        self.assertEqual(len(calls),2)
+        self.assertEqual(self.chat.sent,[])
+        self.chat.editor.fill.assert_not_called()
+
+    def test_manually_sent_during_draft_hold_never_resends(self):
+        self.prepare(); self.chat.draft=P1
+        calls=[]
+        def owner(_):
+            calls.append(1)
+            if len(calls)==1:
+                self.chat.add(P1,"Garden"); self.chat.draft=""; self.chat.attached=0
+            else:
+                self.stop.touch()
+        self.wait.side_effect=owner
+        with self.assertRaises(WorkerStopRequested):
+            g.submit(self.chat,P1,"Copy",attached=True)
+        self.assertEqual(len(calls),2)
+        self.assertEqual(self.chat.sent,[])
+
+    def test_verification_after_hold_stops_without_dispatch(self):
+        self.prepare(); self.chat.draft="Draft"
+        self.wait.side_effect=lambda _: setattr(self.chat,"alert","Unusual activity detected")
+        with self.assertRaises(g.Paused):
+            g.submit(self.chat,P1,"Copy",attached=True)
+        self.assertEqual(self.chat.sent,[])
+
+    def test_quota(self):
+        self.prepare()
+        self.chat.alert = 'You have reached your image limit'
+        with self.assertRaises(g.QuotaExhausted):
+            g.submit(self.chat, P1, 'Chép', attached=True)
+        self.assertFalse(self.chat.sent)
+
+    def test_verification(self):
+        self.prepare()
+        self.chat.alert = 'Verify you are human'
+        with self.assertRaises(g.Paused):
+            g.submit(self.chat, P1, 'Chép', attached=True)
+        self.assertFalse(self.chat.sent)
+
+    def test_stop(self):
+        self.prepare()
+        self.stop.touch()
+        with self.assertRaises(WorkerStopRequested):
+            g.submit(self.chat, P1, 'Chép', attached=True)
+        self.assertFalse(self.chat.sent)
+
+    def test_bad_download_keeps_png(self):
+        self.prepare()
+        self.history()
+        self.chat.add(P3, '', 'corrupt')
+        self.out.mkdir(exist_ok=True)
+        self.dest.write_bytes(png(FULL['old']))
+        before = self.dest.read_bytes()
+        with self.assertRaises(g.Paused):
+            worker.download_gemini_image(self.chat, self.dest, 'corrupt')
+        self.assertEqual(self.dest.read_bytes(), before)
+        self.assertFalse(self.csv.exists())
+
+    def test_observe_image_after_missing_translation(self):
+        def after(p):
+            if p == P2 and self.chat.source == FIRST:
+                self.chat.add(P2, 'Khu vườn')
+                self.chat.add(P3, '', 'one')
+                return True
+        self.chat.after = after
+        self.verify_batch([P1, P2])
+
+    def test_lost_confirmed_turn(self):
+        self.prepare()
+        g.submit(self.chat, P1, 'Chép', attached=True)
+        self.chat.rows.clear()
+        self.wait.side_effect = EOFError()
+        with self.assertRaises(g.Paused):
+            g.submit(self.chat, P2, 'Dịch')
+        self.assertEqual(self.chat.sent, [(FIRST, P1)])
+        self.wait.assert_called_once()
+
+    def test_prior_receipt_hold_rechecks_until_exact_source_metadata(self):
+        self.prepare(); g.submit(self.chat,P1,"Copy",attached=True)
+        self.chat.rows[0]['alt']="Image uploaded"
+        waits=[]
+        def owner(_):
+            waits.append(1)
+            self.assertFalse(self.chat.is_closed())
+            self.assertEqual(self.chat.sent,[(FIRST,P1)])
+            if len(waits)==2:
+                self.chat.rows[0]['alt']=FIRST
+        self.wait.side_effect=owner
+        g.submit(self.chat,P2,"Translate")
+        self.assertEqual(waits,[1,1]); self.assertEqual(self.chat.sent,[(FIRST,P1),(FIRST,P2)])
+
+    def test_prior_receipt_owner_completed_next_steps_observed_no_send(self):
+        self.prepare(); g.submit(self.chat,P1,"Copy",attached=True)
+        self.chat.rows[0]['alt']="Image uploaded"
+        def owner(_):
+            self.chat.rows[0]['alt']=FIRST
+            self.chat.add(P2,'Translation'); self.chat.add(P3,'','one')
+        self.wait.side_effect=owner
+        self.assertEqual(g.submit(self.chat,P2,"Translate"),'Translation')
+        self.assertEqual(g.submit(self.chat,P3,"Image",image=True),'one')
+        self.assertEqual(self.chat.sent,[(FIRST,P1)])
+        self.wait.assert_called_once()
+
+    def test_prior_receipt_appended_turn_disappears_no_auto_send(self):
+        self.prepare(); g.submit(self.chat,P1,"Copy",attached=True)
+        self.chat.rows[0]['alt']="Image uploaded"; waits=[]
+        def owner(_):
+            waits.append(1)
+            if len(waits)==1:
+                self.chat.rows[0]['alt']=FIRST; self.chat.add('foreign prompt','Other')
+            elif len(waits)==2:
+                self.chat.rows=self.chat.rows[:2]
+            else: self.stop.touch()
+        self.wait.side_effect=owner
+        with self.assertRaises(WorkerStopRequested): g.submit(self.chat,P2,"Translate")
+        self.assertEqual(waits,[1,1,1]); self.assertEqual(self.chat.sent,[(FIRST,P1)])
+
+    def test_prior_receipt_missing_chat_binding_never_inferred(self):
+        self.prepare(); g.submit(self.chat,P1,"Copy",attached=True)
+        self.chat._book_chat=None; waits=[]
+        def owner(_):
+            waits.append(1)
+            if len(waits)==1: self.chat._book_chat=self.chat.url
+            else: self.stop.touch()
+        self.wait.side_effect=owner
+        with self.assertRaises(WorkerStopRequested): g.submit(self.chat,P2,"Translate")
+        self.assertEqual(self.chat.sent,[(FIRST,P1)])
+
+    def test_prior_receipt_changed_response_remains_held(self):
+        self.prepare(); g.submit(self.chat,P1,"Copy",attached=True)
+        self.chat.rows[0]['alt']="Image uploaded"; waits=[]
+        def owner(_):
+            waits.append(1)
+            if len(waits)==1:
+                self.chat.rows[0]['alt']=FIRST; self.chat.rows[1]['text']='Changed response'
+            else: self.stop.touch()
+        self.wait.side_effect=owner
+        with self.assertRaises(WorkerStopRequested): g.submit(self.chat,P2,"Translate")
+        self.assertEqual(waits,[1,1]); self.assertEqual(self.chat.sent,[(FIRST,P1)])
+
+    def test_prior_receipt_changed_url_remains_held(self):
+        self.prepare(); g.submit(self.chat,P1,"Copy",attached=True)
+        self.chat.rows[0]['alt']="Image uploaded"; waits=[]
+        def owner(_):
+            waits.append(1)
+            if len(waits)==1:
+                self.chat.rows[0]['alt']=FIRST; self.chat.url=g.URL+'/different'
+            else: self.stop.touch()
+        self.wait.side_effect=owner
+        with self.assertRaises(WorkerStopRequested): g.submit(self.chat,P2,"Translate")
+        self.assertEqual(self.chat.sent,[(FIRST,P1)])
+
+    def test_prior_receipt_source_url_changed_same_name_remains_held(self):
+        self.prepare(); g.submit(self.chat,P1,"Copy",attached=True)
+        self.chat.rows[0]['alt']="Image uploaded"; waits=[]
+        def owner(_):
+            waits.append(1)
+            if len(waits)==1:
+                self.chat.rows[0]['alt']=FIRST; self.chat.rows[0]['src']='different-source-bytes'
+            else: self.stop.touch()
+        self.wait.side_effect=owner
+        with self.assertRaises(WorkerStopRequested): g.submit(self.chat,P2,"Translate")
+        self.assertEqual(waits,[1,1]); self.assertEqual(self.chat.sent,[(FIRST,P1)])
+
+    def test_prior_receipt_changed_attachment_remains_held(self):
+        self.prepare(); g.submit(self.chat,P1,"Copy",attached=True)
+        self.chat.rows[0]['alt']="Image uploaded"; waits=[]
+        def owner(_):
+            waits.append(1)
+            if len(waits)==1:
+                self.chat.rows[0]['alt']=FIRST; self.chat.attached=1
+            else: self.stop.touch()
+        self.wait.side_effect=owner
+        with self.assertRaises(WorkerStopRequested): g.submit(self.chat,P2,"Translate")
+        self.assertEqual(self.chat.sent,[(FIRST,P1)])
+
+    def test_prior_receipt_refusal_after_review_blocks(self):
+        self.prepare(); g.submit(self.chat,P1,"Copy",attached=True)
+        self.chat.rows[0]['alt']="Image uploaded"
+        def owner(_):
+            self.chat.rows[0]['alt']=FIRST; self.chat.rows[1]['text']='I cannot comply'
+        self.wait.side_effect=owner
+        with self.assertRaises(g.Paused): g.submit(self.chat,P2,"Translate")
+        self.assertEqual(self.chat.sent,[(FIRST,P1)])
+
+    def test_prior_receipt_security_after_review_blocks(self):
+        self.prepare(); g.submit(self.chat,P1,"Copy",attached=True)
+        self.chat.rows[0]['alt']="Image uploaded"
+        self.wait.side_effect=lambda _: setattr(self.chat,'alert','Unusual activity detected')
+        with self.assertRaises(g.Paused): g.submit(self.chat,P2,"Translate")
+        self.assertEqual(self.chat.sent,[(FIRST,P1)])
+
+    def test_changed_draft(self):
+        self.prepare()
+        g.submit(self.chat, P1, 'Chép', attached=True)
+        self.chat.draft = 'Nội dung khác'
+        self.wait.side_effect = EOFError()
+        with self.assertRaises(g.Paused):
+            g.submit(self.chat, P2, 'Dịch')
+        self.assertEqual(self.chat.draft, 'Nội dung khác')
+        self.assertEqual(self.chat.sent, [(FIRST, P1)])
+        self.wait.assert_called_once()
+
+    def test_new_attachment(self):
+        self.prepare()
+        g.submit(self.chat, P1, 'Chép', attached=True)
+        self.chat.attached = 1
+        with self.assertRaises(g.Paused):
+            g.submit(self.chat, P2, 'Dịch')
+        self.assertEqual(self.chat.sent, [(FIRST, P1)])
+
+    def test_quota_inside_manual_response(self):
+        self.prepare()
+        self.intervene(lambda: (self.chat.add(P1, 'Garden'), self.chat.add(P2, 'You have reached your quota')))
+        with self.assertRaises(g.QuotaExhausted):
+            g.submit(self.chat, P1, 'Chép', attached=True)
+        self.assertEqual(self.chat.sent, [(FIRST, P1)])
+
+    def test_busy_after_continue(self):
+        def busy():
+            self.history()
+            self.chat.busy = True
+        self.blocked(busy)
+
+    def test_changed_query_on_reload(self):
+        self.prepare()
+        self.history()
+        self.chat.add(P3, '', 'one')
+        self.chat.on_reload = lambda: self.chat.rows[2].update(text='Other')
+        with self.assertRaises(g.Paused):
+            g._saved_image(self.chat, self.chat.url, P3)
+
+    def test_switched_chat_before_download(self):
+        self.prepare()
+        for prompt, stage in zip([P1, P2, P3], ['Chép', 'Dịch', 'Tạo ảnh']):
+            src = g.submit(self.chat, prompt, stage, attached=prompt == P1, image=prompt == P3)
+        self.chat.url = g.URL + '/other'
+        self.out.mkdir(exist_ok=True)
+        with self.assertRaises(g.Paused):
+            worker.download_gemini_image(self.chat, self.dest, src)
+        self.assertEqual(self.chat.saved, [])
+
+    def test_late_image_from_other_query(self):
+        self.prepare()
+        self.history()
+        self.chat.add(P3, '', 'one')
+        self.chat.on_reload = lambda: self.chat.add('other', '', 'old')
+        with self.assertRaises(g.Paused):
+            g._saved_image(self.chat, self.chat.url, P3)
+
+    def test_copy_retry_is_ambiguous(self):
+        self.blocked(lambda: (self.chat.add(P1, 'Garden'), self.history(), self.chat.add(P3, '', 'one')))
+
+    def test_altered_translation(self):
+        self.prepare()
+        g.submit(self.chat, P1, 'Chép', attached=True)
+        self.chat.add('không ' + P2, 'Khu vườn')
+        self.wait.side_effect = EOFError()
+        with self.assertRaises(g.Paused):
+            g.submit(self.chat, P3, 'Tạo ảnh', image=True)
+        self.assertEqual(self.chat.sent, [(FIRST, P1)])
+        self.wait.assert_called_once()
+
+    def test_user_edit_after_text_only(self):
+        def after(prompt):
+            if self.chat.source == FIRST and prompt == P3:
+                self.chat.add(P3, 'I can only generate text')
+                return True
+        self.chat.after = after
+
+        def edit(_):
+            self.chat.rows[-2]['text'] = P3 + '.'
+            self.chat.rows[-1].update(text='', images=['one'])
+        self.wait.side_effect = edit
+        self.verify_batch([P1, P2, P3])
+        self.wait.assert_called_once()
+
+    def test_new_query_after_text_only(self):
+        def after(prompt):
+            if self.chat.source == FIRST and prompt == P3:
+                self.chat.add(P3, 'I can only generate text')
+                return True
+        self.chat.after = after
+        self.wait.side_effect = lambda _: self.chat.add(P3, '', 'one')
+        self.verify_batch([P1, P2, P3])
+        self.wait.assert_called_once()
+
+    def test_manually_edited_prompt_before_poll(self):
+        def after(prompt):
+            if self.chat.source == FIRST and prompt == P3:
+                self.chat.add(P3 + '.', '', 'one')
+                return True
+        self.chat.after = after
+        self.verify_batch([P1, P2, P3])
+
+    def test_changed_source_before_download(self):
+        self.prepare()
+        for prompt, stage in zip([P1, P2, P3], ['Chép', 'Dịch', 'Tạo ảnh']):
+            src = g.submit(self.chat, prompt, stage, attached=prompt == P1, image=prompt == P3)
+        self.chat.rows[0]['alt'] = SECOND
+        self.out.mkdir(exist_ok=True)
+        with self.assertRaises(g.Paused):
+            worker.download_gemini_image(self.chat, self.dest, src)
+        self.assertEqual(self.chat.saved, [])
+
+    def test_quota_after_manual_image(self):
+        self.prepare()
+        self.intervene(lambda: (self.history(), self.chat.add(P3, 'You have reached your image limit')))
+        with self.assertRaises(g.QuotaExhausted):
+            g.submit(self.chat, P1, 'Chép', attached=True)
+        self.assertFalse(self.chat.saved)
+        self.assertEqual(self.chat.sent, [(FIRST, P1)])
+
+    def test_pending_image_does_not_resend(self):
+        def pending():
+            self.history()
+            self.chat.add(P3)
+        self.blocked(pending)

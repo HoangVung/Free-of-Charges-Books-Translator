@@ -126,6 +126,8 @@ class WebFrontendTests(unittest.TestCase):
         self.assertEqual(page.locator("#backend").text_content(), "fake-webview2")
         self.assertEqual(page.locator("#log").text_content(), "initial log\n")
         self.assertEqual(page.locator("#account-select option").count(), 2)
+        self.assertEqual(page.locator("#browser-channel").count(), 0)
+        self.assertIn("Playwright", page.locator("#browser-fixed").text_content())
         self.assertEqual(page.locator("#account-select").input_value(), "business")
         self.assertIn("sample@example.com", page.locator("#account-select option[value=business]").text_content())
         self.assertIn("Example Business", page.locator("#account-identity-status").text_content())
@@ -134,7 +136,17 @@ class WebFrontendTests(unittest.TestCase):
         self.assertEqual(page.locator("#account-name").input_value(), "Business")
         self.assertEqual(page.locator("#account-email").text_content(), "sample@example.com")
         self.assertEqual(page.locator("#account-type").text_content(), "ChatGPT")
+        picker = page.locator("#expected-workspace")
+        self.assertTrue(picker.is_visible())
+        self.assertEqual(picker.input_value(), "")
+        picker.select_option("Personal")
+        self.assertEqual(page.evaluate("formPayload().expected_workspace"), "Personal")
+        self.assertEqual(page.evaluate("formPayload().workspace_account_id"), "business")
+        self.assertIn("Example Business", page.locator("#account-identity-status").text_content())
+        picker.select_option("")
         page.locator("#service").select_option("gemini")
+        self.assertFalse(picker.is_visible())
+        self.assertNotIn("expected_workspace", page.evaluate("formPayload()"))
         self.assertEqual(page.locator("#account-type").text_content(), "Gemini")
         self.assertEqual(page.locator("#account-email").text_content(), "Chưa xác minh")
         self.assertNotIn("Example Business", page.locator("#account-identity-status").text_content())
@@ -279,6 +291,54 @@ class WebFrontendTests(unittest.TestCase):
         self.assertEqual(page.locator("#account-email").text_content(), "gemini@example.com")
         self.assertEqual(page.locator("#account-type").text_content(), "Gemini")
         self.assertNotIn("Workspace", page.locator("#account-identity-status").text_content())
+        page.evaluate("""() => {
+          const s = sessions.get("book-1");
+          window.sendEvent = type => window.batchTranslatorReceive({type,sequence:s.sequence+1,payload:{}});
+          sendEvent('process_started');
+          sendEvent('manual_action_required');
+          window.acks = 0;
+          window.pywebview.api.continue_manual_intervention = () => new Promise(resolve => {
+            window.acks++;
+            window.acknowledge = () => {sendEvent('continue_sent'); resolve({ok:true,data:{}})};
+          });
+        }""")
+        page.locator("#continue").click(timeout=3000)
+        page.evaluate("document.querySelector('#continue').click()")
+        self.assertTrue(page.locator("#continue").is_disabled())
+        self.assertEqual(page.evaluate("window.acks"), 1)
+        page.evaluate("acknowledge()")
+        self.assertTrue(page.locator("#continue").is_disabled())
+        page.evaluate("sendEvent('manual_action_required')")
+        self.assertTrue(page.locator("#continue").is_enabled())
+        page.evaluate("""async () => {
+          sendEvent('process_completed');
+          window.bridgeCalls.length=0;
+          window.offer='15_015.jpg';
+          window.pywebview.api.save_settings = async payload => ({ok:true,data:{
+            settings:{...state.settings,...payload},saved_result:window.offer}});
+          await save(false);
+        }""")
+        # An older bridge may still offer a result. Never add an extra
+        # action or dispatch a second job in response to that event.
+        page.evaluate("""() => window.batchTranslatorReceive({
+          type:'saved_result_changed',sequence:state.sequence+1,payload:{image:'15_015.jpg'}
+        })""")
+        self.assertEqual(page.locator('#saved-result, [data-mode="download_only"]').count(), 0)
+        self.assertEqual(page.locator('.dock-actions button').count(), 5)
+        self.assertEqual(page.locator('.dock-actions [data-mode]').evaluate_all(
+            "els => els.map(el => el.dataset.mode)"), ['retry', 'force', 'main'])
+        self.assertEqual(page.locator('.dock-actions button').evaluate_all(
+            """els => new Set(els.map(el => {
+              const rect = el.getBoundingClientRect();
+              return Math.round(rect.y + rect.height / 2);
+            })).size"""), 1)
+        page.evaluate("sendEvent('auto_next_cancelled')")
+        page.locator('#source-folder').fill('D:/other')
+        page.evaluate("async () => {window.offer='';await save(false)}")
+        page.evaluate("async () => {window.offer='14_014.jpg';await save(false)}")
+        self.assertEqual(page.locator('.dock-actions button').count(), 5)
+        self.assertTrue(page.locator('[data-mode="main"]').is_enabled())
+        self.assertFalse(page.evaluate("bridgeCalls.some(row=>row[0]==='start_batch')"))
         page.close()
 
     def test_realtime_log_arriving_during_initial_snapshot_is_not_overwritten(self):

@@ -40,7 +40,7 @@ from desktop.folder_progress import FolderProgress
 from desktop.quota_limits import QuotaLimits
 
 
-VALID_MODES = {"main", "retry", "force"}
+VALID_MODES = {"main", "retry", "force", "download_only"}
 VALID_FOLDER_KINDS = {"source", "output", "profile"}
 RUN_CONFIGURATION_KEYS = {
     "image_folder",
@@ -51,6 +51,7 @@ RUN_CONFIGURATION_KEYS = {
     "auto_next_enabled",
     "auto_next_delay_minutes",
     *DELAY_DEFAULTS,
+    "browser_channel",
     "auto_account_fallback_enabled",
     "service",
 }
@@ -74,6 +75,38 @@ def json_safe(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [json_safe(item) for item in value]
     return str(value)
+
+
+def _display_log(text: str) -> str:
+    """Presentation only. Never alter controller events, copy or export."""
+    out = []
+    for line in text.splitlines(keepends=True):
+        msg = line.strip()
+        if msg.startswith("Gemini | live download diagnostic: "):
+            code = msg.partition(": ")[2].partition(" ")[0]
+            if code == "account_unknown":
+                out.append("Gemini • Chưa đọc được tài khoản. Mở ảnh đại diện trong chat.\n")
+            elif code == "account_mismatch":
+                out.append("Gemini • Tài khoản không khớp. Đã dừng tải ảnh.\n")
+            continue
+        if msg.startswith(("Gemini | prior receipt diagnostic:", "Gemini | saved image diagnostic:",
+                           "Gemini | source pixel diagnostic:", "Gemini | source upload proof:",
+                           "Gemini | Send control diagnostic:",
+                           "Gemini | Dịch | Dang giu cua so: chua xac nhan", "Gemini | Tạo ảnh | Dang giu cua so: chua xac nhan",
+                           "Chi bam Tiep tuc NEU anh da xem truc tiep anh nguon",
+                           "Cho kiem tra cac buoc Gemini... Gemini | Explicit operator source confirmation")):
+            continue
+        if msg == "MANUAL_ACTION_REQUIRED":
+            out.append("⏸ Cần kiểm tra.\n")
+        elif msg.startswith("XAC NHAN ANH NGUON:"):
+            out.append("Lượt cũ đang chờ đối chiếu tệp. Nếu chưa chắc, bấm Dừng.\n")
+        elif msg == "Gemini • Dịch • đã gõ vào ô nhập đang nhận phím":
+            out.append("Gemini • Đã nhập lệnh dịch\n")
+        elif msg.startswith("Gemini • ") and msg.endswith(" • đã gõ vào ô nhập đang nhận phím"):
+            continue
+        else:
+            out.append(line)
+    return "".join(out)
 
 
 class WebApi:
@@ -181,6 +214,8 @@ class WebApi:
     def _push_event(self, event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         with self._event_lock:
             self.sequence += 1
+            if event_type == "log_appended":
+                payload = dict(payload, text=_display_log(payload.get("text", "")))
             message = {"sequence": self.sequence, "type": event_type, "payload": json_safe(payload)}
             message.update(session_id=self.session_id, run_id=self.run_id)
             self.sent_events.append(message)
@@ -200,6 +235,7 @@ class WebApi:
             self._request_folder_progress(refresh=True)
         if kind == "process_completed":
             self._remove_snapshot()
+            self._push_event("saved_result_changed", {"image": self._saved_offer()})
         if kind == "process_started":
             self._set_status("status_running")
             self._append_log(f"\n=== {data['mode'].upper()} ===\n")
@@ -278,7 +314,16 @@ class WebApi:
                 return
             if email and (len(email) > 254 or not EMAIL.fullmatch(email)):
                 return
+            if event["service"] == "chatgpt" and not email:
+                self._append_log("Chưa đọc được email ChatGPT. Chưa lưu xác minh mới.\n")
+                return
             previous = account.copy()
+            if event["service"] == "chatgpt":
+                from profile_identity import workspace_type
+                account.pop("verified_workspace_type", None)
+                kind = workspace_type(workspace)
+                if email and kind and event.get("workspace_type") == kind:
+                    account["verified_workspace_type"] = kind
             account.update(verified_email=email,
                            verified_workspace=workspace[:120],
                            verified_at=datetime.now(timezone.utc).isoformat(),
@@ -442,17 +487,25 @@ class WebApi:
             account["name"] = configured["name"]
         return account
 
+    def _saved_offer(self):
+        if (self._closed or self.controller.is_running() or self.controller.state.auto_next_active
+                or self._reflow_lock.locked() or self.settings.get("service") != "gemini"):
+            return ""
+        from saved_result import offer
+        return offer(self._public_settings(), self.data_dir)
+
     def _snapshot(self) -> dict[str, Any]:
         self._expire_due_quotas()
         folder_progress = self._request_folder_progress()
         state = asdict(self.controller.state)
         state["status"] = dict(self.status)
-        state["log_history"] = "".join(self.controller.log_history)
+        state["log_history"] = _display_log("".join(self.controller.log_history))
         state["sequence"] = self.sequence
         state["run_id"] = self.run_id
         state["folder_progress"] = folder_progress
         state["quota_limits"] = self._quota_limits.snapshot(self._accounts())
         state["last_attempted_account"] = self._get_last_attempted_account()
+        state["saved_result"] = self._saved_offer()
         return json_safe(state)
 
     def _public_settings(self) -> dict[str, Any]:
@@ -502,7 +555,7 @@ class WebApi:
             self._configure_controller()
             self._dispatch_once()
             self._request_folder_progress(refresh=True)
-            return success({"settings": self._public_settings()})
+            return success({"settings": self._public_settings(), "saved_result": self._saved_offer()})
         except Exception as exc:
             return failure(exc)
 
@@ -564,6 +617,9 @@ class WebApi:
             return failure(exc)
 
     def _start(self, mode: str, *, auto_started: bool = False) -> None:
+        if mode == "download_only":
+            if auto_started or not self._saved_offer():
+                raise ValueError("Chưa xác minh được kết quả cũ. Không gửi lại lệnh.")
         if self._reflow_lock.locked():
             raise RuntimeError(self._text("reflow_wait"))
         if self.controller.is_running():
@@ -667,6 +723,7 @@ class WebApi:
         return success({
             "accounts": [dict(account) for account in self._accounts()],
             "active_id": self.settings[self._active_key],
+            "saved_result": self._saved_offer(),
         })
 
     def select_account(self, account_id: Any) -> dict[str, Any]:

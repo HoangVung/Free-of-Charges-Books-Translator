@@ -102,6 +102,13 @@ def _copy_ignore(source):
     return ignore
 
 
+def browser_launch_options(settings):
+    """Use Playwright Chromium only; legacy Chrome selections cannot override it."""
+    # Never request a system Chrome channel or executable. The launcher points
+    # PLAYWRIGHT_BROWSERS_PATH to the repository's Chromium installation.
+    return {}
+
+
 def prepare_profile_dir(configured):
     """Copy a legacy cloud profile once, atomically, without modifying it.
 

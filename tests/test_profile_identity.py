@@ -40,7 +40,7 @@ class TestIdentity(unittest.TestCase):
         button.get_attribute.return_value="false"
         page.locator.side_effect=[button]
         self.assertEqual(visible_identity(page,"chatgpt"),("",""))
-
+    
     def test_no_other_origin(self):
         page=MagicMock(url="https://example.com/")
         self.assertEqual(visible_identity(page,"chatgpt"),("",""))
@@ -54,7 +54,7 @@ class TestIdentity(unittest.TestCase):
         self.assertTrue(inspect_login(page,"gemini",wait,check,emit,"x","profile"))
         wait.assert_called_once_with("")
         emit.assert_called_once()
-
+    
     def test_legacy_worker_signature_returns_page(self):
         page=MagicMock(url="https://gemini.google.com/app")
         def old_check(page, service="chatgpt", timeout=30):

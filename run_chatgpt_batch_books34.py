@@ -22,7 +22,8 @@ from progress_utils import (
     read_latest_progress, reconcile, select_sources, submit_once,
 )
 from response_reader import ASSISTANT_MESSAGE_SELECTOR, USER_MESSAGE_SELECTOR, get_assistant_response_snapshot, stop_on_unusual_activity
-from browser_profiles import prepare_profile_dir
+import workspace_guard
+from browser_profiles import browser_launch_options, prepare_profile_dir
 from image_quota import browser_offset_minutes, find_image_quota_marker, quota_evidence, response_signature
 from batch_delays import pause_between_steps
 from worker_control import (
@@ -153,6 +154,7 @@ def normalize_chatgpt_accounts(raw_accounts, legacy_profile_dir=""):
                 "id": account_id,
                 "name": name,
                 "profile_dir": profile_dir,
+                **workspace_guard.metadata(raw),
             })
             seen_ids.add(account_id)
             seen_profiles.add(normalized_profile)
@@ -600,9 +602,11 @@ def wait_signed_in_session(page, service="chatgpt", timeout=30):
 
 def launch_persistent_context(playwright, profile_dir):
     check_stop_requested()
+    options = browser_launch_options(CFG)
     profile_dir = str(prepare_profile_dir(profile_dir))
     check_stop_requested()
     return playwright.chromium.launch_persistent_context(
+        **options,
         user_data_dir=profile_dir,
         headless=False,
         accept_downloads=True,
@@ -665,7 +669,8 @@ def login_only():
             # Keep this browser visible: the user needs it to complete sign-in.
             from profile_identity import inspect_login
             if not inspect_login(page, SERVICE, wait_for_continue, wait_signed_in_session,
-                                  emit_account_event, CFG.get("active_" + SERVICE + "_account_id", ""), PROFILE_DIR):
+                                  emit_account_event, CFG.get("active_" + SERVICE + "_account_id", ""), PROFILE_DIR,
+                                  accounts=CFG.get("chatgpt_accounts") or ()):
                 return 1
             print(f"✅ Phiên {SERVICE.upper()} đã sẵn sàng.")
         finally:
@@ -773,6 +778,7 @@ def upload_image(page, img, service=SERVICE):
         raise Exception("Không tìm thấy nút 'Tải tệp lên' để gửi ảnh lên Gemini")
     else:
         wait_if_cloudflare(page)
+        workspace_guard.check(page, CFG, PROFILE_DIR, wait_for_continue, stop_on_unusual_activity)
         try:
             composer.upload(page, img)
         except composer.UploadQuotaError as exc:
@@ -788,7 +794,8 @@ def wait_upload_attached(page, timeout=90):
     print("→ Chờ nhận diện ảnh tải lên trong ô nhập")
     deadline = time.monotonic() + timeout
     state = {'reason': 'timeout'}
-    while time.monotonic() < deadline:
+    # Drain any confirmation that arrived during the final polling sleep.
+    while True:
         wait_if_cloudflare(page)
         evidence = composer.get_upload_quota_evidence(page)
         if evidence:
@@ -799,15 +806,26 @@ def wait_upload_attached(page, timeout=90):
             composer.require_single_attachment(page)
         if state['upload_error']:
             break
-        if state['attachment_count'] and not state['uploading']:
+        if state['attachment_count'] == state['preview_count'] == 1 and state['reason'] == 'ready' and state.get('attachment_state') == 'ready':
             print("✓ Đã nhận diện ảnh tải lên trong ô nhập")
             return True
-        sleep(min(1, max(0, deadline - time.monotonic())))
-    reason = 'attachment_missing' if state['reason'] == 'ready' else state['reason']
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        sleep(min(1, remaining))
+    reason = ('attachment_missing' if not state.get('preview_count') else state.get('attachment_state', 'unconfirmed')) if state['reason'] == 'ready' else state['reason']
     composer.diagnostic(page, DOWNLOAD_FOLDER, 'attachment', reason)
     if reason == 'attachment_missing' and not state.get('preview_count'):
         raise composer.MissingPreview("Không xác nhận được ảnh đã tải lên: thiếu ảnh xem trước.")
-    raise RuntimeError("Không xác nhận được ảnh đã attach vào composer sau khi upload: " + reason)
+    receipt = vars(page).get("_book3_receipt")
+    if reason == "unconfirmed" and receipt is not None:
+        if receipt.awaiting_readback and not receipt.failed:
+            raise composer.AttachmentUnconfirmed(
+                "Đã lưu tệp nhưng kết nối bị ngắt trước khi ChatGPT xác nhận xử lý xong. Chưa gửi lệnh.")
+        if receipt.selected and receipt.shape.get("source_verified") is False:
+            raise composer.AttachmentUnconfirmed(
+                "Chưa xác minh được nội dung tệp đã chọn với ảnh gốc. Chưa gửi lệnh.")
+    raise composer.AttachmentUnconfirmed("Không xác nhận được ảnh đính kèm sau khi tải lên: " + reason)
 
 def wait_prompt_ready(page, timeout=120):
     deadline = time.monotonic() + timeout
@@ -1050,8 +1068,10 @@ def send_prompt(page, text, max_send_attempts=4, *, image_baseline=None):
             # A click can dispatch before Playwright reports a timeout.
             if SERVICE == "chatgpt":
                 stop_on_unusual_activity(page)
+                workspace_guard.check(page, CFG, PROFILE_DIR, wait_for_continue, stop_on_unusual_activity,
+                                      draft=lambda: get_prompt_text(page), expected_text=text)
                 if text == PROMPT_CHEP_LAI:
-                    composer.require_single_attachment(page)
+                    composer.require_single_attachment(page, DOWNLOAD_FOLDER)
             action_attempted = True
             if not click_send_button(page):
                 raise SendNotReadyError('Nút gửi vừa thay đổi; chưa gửi prompt, không thử Enter.')
@@ -2125,7 +2145,7 @@ def main():
                                 account_states=account_states,
                             )
 
-                            if not parse_bool(CFG.get("auto_account_fallback_enabled", True)):
+                            if (SERVICE == "chatgpt" and workspace_guard.pinned(CFG)) or not parse_bool(CFG.get("auto_account_fallback_enabled", True)):
                                 batch_result["waiting_quota"] = True
                                 batch_result["waiting_reason"] = "Tự chuyển tài khoản đang tắt"
                                 batch_result["waiting_image"] = img.name
@@ -2208,7 +2228,7 @@ def main():
                             print(f"🔁 Chuyển sang {current_account['name']}, chạy lại ảnh {img.name}")
                             continue
 
-                        except (PromptSendUncertainError, fixed_canvas.CanvasSaveError) as exc:
+                        except (PromptSendUncertainError, fixed_canvas.CanvasSaveError, composer.AttachmentUnconfirmed) as exc:
                             stage = getattr(exc, "stage", "send_unconfirmed")
                             reason = f"{img.name}: {exc}"
                             print(f"⚠ {reason}")

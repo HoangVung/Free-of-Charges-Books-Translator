@@ -12,6 +12,16 @@ import run_chatgpt_batch as worker
 from test_image_results import image_url, image_bytes
 
 
+class GeminiImageWaitTests(unittest.TestCase):
+    def test_pause_after_five_minutes_without_resubmitting(self):
+        page = object()
+        with patch.object(worker, "SERVICE", "gemini"), \
+                patch.object(g, "submit", side_effect=g.Paused("timeout")) as submit:
+            with self.assertRaises(g.Paused):
+                worker.try_create_image(page, [])
+            submit.assert_called_once_with(page, g.IMAGE_PROMPT, "Tạo ảnh", image=True, timeout=300)
+
+
 class GeminiWebTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -40,18 +50,47 @@ class GeminiWebTests(unittest.TestCase):
         <button aria-label="Gửi tin nhắn" id="send">Send</button></input-area-v2>
         <script>
         window.sent=[];
-        photo.onchange=()=>{let im=new Image();im.src=URL.createObjectURL(photo.files[0]);photo.after(im)};
+        photo.onchange=()=>{let im=new Image();im.src='SOURCE_IMAGE';im.alt=photo.files[0].name;photo.after(im)};
+        function attachNewChat() {
+          if (document.getElementById('fixtureNewChat')) return;
+          const button=document.createElement('button');button.id='fixtureNewChat';button.textContent='New chat';
+          button.onclick=()=>{
+            history.replaceState({}, '', '/app');
+            document.querySelectorAll('user-query,model-response,input-area-v2 img').forEach(n=>n.remove());
+            photo.value='';sent.length=0;document.querySelector('.ql-editor').innerText='';send.disabled=false;
+            mode.textContent='Hydrogen';mode.hidden=false;button.remove();
+          }; document.body.append(button);
+        }
+        function persistChat() {
+          if (!location.pathname.startsWith('/app/fixture-')) return;
+          sessionStorage.setItem(location.pathname, JSON.stringify({
+            sent, html:[...document.querySelectorAll('user-query,model-response')].map(n=>n.outerHTML).join(''),
+            modeHidden:mode.hidden
+          }));
+          attachNewChat();
+        }
+        const saved=sessionStorage.getItem(location.pathname);
+        if (location.pathname.startsWith('/app/fixture-') && saved) {
+          const state=JSON.parse(saved);sent=state.sent;mode.hidden=state.modeHidden;
+          document.body.insertAdjacentHTML('beforeend',state.html);attachNewChat();
+        }
         send.onclick=()=>{
           let editor=document.querySelector('.ql-editor');
           sent.push(editor.innerText);editor.innerText='';
+          if (sent.length === 1 && photo.files[0] && location.pathname === '/app') {
+            history.pushState({}, '', '/app/fixture-' + photo.files[0].name.replace(/[^a-zA-Z0-9_-]/g, '_'));
+          }
           let user=document.createElement('user-query');user.textContent=sent.at(-1);document.body.append(user);
+          // Submitted previews now belong to the previous query, not the new draft.
+          document.querySelectorAll('input-area-v2 img').forEach(img => user.append(img));
           let reply=document.createElement('model-response');document.body.append(reply);
           reply.innerHTML=['Garden','Khu vườn','<button><img src="RESULT"></button><button aria-label="Download full size" onclick="location.href=\\'/file\\'">↓</button>'][sent.length-1];
+          persistChat();
         }
-        </script>""".replace("RESULT", image_url(size=(210, 120)))
+        </script>""".replace("RESULT", image_url(size=(210, 120))).replace("SOURCE_IMAGE", image_url(size=(120, 150)))
         self.data = image_bytes("JPEG", (840, 480))
         def route(r):
-            if r.request.url == g.URL:
+            if r.request.url == g.URL or r.request.url.startswith(g.URL + "/fixture-"):
                 r.fulfill(content_type="text/html; charset=utf-8", body=self.html)
             elif r.request.url == "https://gemini.google.com/file":
                 r.fulfill(headers={"Content-Disposition": "attachment; filename=full.jpg"}, body=self.data)
@@ -109,6 +148,15 @@ class GeminiWebTests(unittest.TestCase):
         self.assertEqual(action.inner_text(), "Tải xuống")
 
     def test_three_turns_full_resolution_normalized_and_recorded(self):
+        self.page.evaluate("""() => {
+            const el = document.querySelector('.ql-editor');
+            send.addEventListener('click', () => {
+                if (sent.length === 2) send.disabled = true;
+            });
+            el.onkeydown = e => {
+                if (sent.length === 2 && e.key !== 'Enter') send.disabled = false;
+            };
+        }""")
         submit = g.submit
         with patch.multiple(worker, SERVICE="gemini", DOWNLOAD_FOLDER=str(self.root),
                             CFG=dict(after_translation_seconds=0, after_transcription_seconds=0)), \
@@ -161,6 +209,7 @@ class GeminiWebTests(unittest.TestCase):
             indices = {self.source: 1, second: 2}
             worker.process_one(self.page, indices, self.source)
             self.page.evaluate("""() => {
+                document.getElementById('fixtureNewChat')?.remove();
                 history.replaceState({}, '', '/app/previous-chat');
                 mode.hidden = true;
                 const newChat = document.createElement('button');
@@ -177,7 +226,9 @@ class GeminiWebTests(unittest.TestCase):
                 document.body.append(newChat);
             }""")
             worker.process_one(self.page, indices, second)
-        navigate.assert_not_called()
+        # Each bound output must reload its own exact chat, never navigate to a generic app for retry.
+        self.assertEqual([call.args[0] for call in navigate.call_args_list],
+                         [g.URL + '/fixture-1_001_png', g.URL + '/fixture-2_002_png'])
         self.assertEqual(self.page.locator("#mode").inner_text(), "Hydrogen")
         self.assertEqual(self.page.evaluate("sent"), [worker.PROMPT_CHEP_LAI, worker.PROMPT_DICH, g.IMAGE_PROMPT])
         self.assertEqual([call.args[1] for call in progress.call_args_list], [self.source.name, second.name])
@@ -422,14 +473,180 @@ class GeminiWebTests(unittest.TestCase):
             g.submit(self.page, "Test", "Dịch", timeout=.6)
         self.assertEqual(self.page.evaluate("sent"), ["once"])
 
+    def test_transcription_refusal_stops_without_subsequent_prompt(self):
+        self.page.evaluate("""() => {
+            const original = send.onclick;
+            send.onclick = () => {
+                original();
+                if (sent.length === 1)
+                    document.querySelector('model-response').textContent = 'Tôi không thể chép nguyên văn.';
+            };
+        }""")
+        g.upload(self.page, self.source)
+        g.wait_attached(self.page, timeout=4)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(g.STOP_FILE_ENV, None)
+            with self.assertRaises(g.Paused):
+                g.submit(self.page, worker.PROMPT_CHEP_LAI, "Chép", attached=True, timeout=6, stable=.05)
+        self.assertEqual(self.page.evaluate("sent"), [worker.PROMPT_CHEP_LAI])
+        self.assertFalse(self.dest.exists())
+
+    def test_transcription_limit_still_stops(self):
+        g.upload(self.page, self.source)
+        g.wait_attached(self.page, timeout=4)
+        self.page.evaluate("""() => {
+            const original = send.onclick;
+            send.onclick = () => {
+                original();
+                document.querySelector('model-response').textContent =
+                    'Tôi không thể chép. Vui lòng thử lại sau 15 phút.';
+            };
+        }""")
+        with self.assertRaisesRegex(g.Paused, "yêu cầu chờ"):
+            g.submit(self.page, worker.PROMPT_CHEP_LAI, "Chép", attached=True, timeout=5, stable=.1)
+        self.assertEqual(self.page.evaluate("sent"), [worker.PROMPT_CHEP_LAI])
+
     def test_text_only_refusal_stops_after_one_request(self):
         self.page.evaluate("""() => { send.onclick = () => {
             sent.push('once')
             document.body.insertAdjacentHTML('beforeend',
                 '<user-query>Test</user-query><model-response>Gemini đã nói<br>Yêu cầu của bạn nằm ngoài khả năng tôi được lập trình.</model-response>')
         }}""")
-        with self.assertRaisesRegex(g.Paused, "từ chối"):
+        with self.assertRaises(g.ProviderResponseError) as error:
             g.submit(self.page, "Test", "Tạo ảnh", image=True, timeout=5, stable=.1)
+        self.assertIn("từ chối", error.exception.internal_reason)
+        self.assertIn("Lỗi phản hồi Gemini", str(error.exception))
+        self.assertEqual(self.page.evaluate("sent"), ["once"])
+
+    def test_refusal_waits_for_review_and_never_resubmits(self):
+        import contextlib
+        import io
+        self.page.evaluate("""() => { send.onclick = () => {
+            sent.push('once')
+            document.body.insertAdjacentHTML('beforeend',
+                '<user-query>Test</user-query><model-response>Gemini đã nói<br>Tôi không thể thực hiện yêu cầu này.</model-response>')
+        }}""")
+        messages = io.StringIO()
+        def acknowledge(_):
+            self.assertFalse(self.page.is_closed())
+            self.assertNotIn("Tôi không thể thực hiện yêu cầu này.", messages.getvalue())
+            self.assertIn("Lỗi phản hồi Gemini", messages.getvalue())
+            import json
+            records=list(self.root.glob("gemini-refusal-*/response.json"))
+            self.assertEqual(len(records),1)
+            self.assertEqual(json.loads(records[0].read_text(encoding="utf-8"))["response"],"Tôi không thể thực hiện yêu cầu này.")
+            self.assertEqual(self.page.evaluate("sent"), ["once"])
+        with patch.dict(os.environ, {g.STOP_FILE_ENV: str(self.root / "stop")}), \
+                patch.object(g.tempfile, "gettempdir", return_value=str(self.root)), \
+                patch.object(g, "wait_for_continue", side_effect=acknowledge) as wait, \
+                contextlib.redirect_stdout(messages):
+            with self.assertRaises(g.ProviderResponseError) as error:
+                g.submit(self.page, "Test", "Dịch", timeout=5, stable=.1)
+        wait.assert_called_once()
+        self.assertIn("từ chối", error.exception.internal_reason)
+        self.assertIn("Lỗi phản hồi Gemini", str(error.exception))
+        self.assertEqual(self.page.evaluate("sent"), ["once"])
+        self.assertIn("MANUAL_ACTION_REQUIRED", messages.getvalue())
+        self.assertEqual(len(list(self.root.glob("gemini-refusal-*/response.png"))), 1)
+
+    def _image_capability_notice(self):
+        self.page.evaluate("""() => {
+            history.pushState({}, '', '/app/image-review-test');
+            document.body.insertAdjacentHTML('beforeend',
+                '<user-query>Copy</user-query><model-response>Original</model-response>'
+                + '<user-query>Translate</user-query><model-response>Translation</model-response>');
+            send.onclick = () => {
+                const editor = document.querySelector('.ql-editor');
+                sent.push(editor.innerText); editor.innerText = '';
+                const query = document.createElement('user-query');
+                query.textContent = sent.at(-1);
+                document.body.append(query);
+                const reply = document.createElement('model-response');
+                reply.textContent =
+                    'Tôi không thể giúp bạn việc đó, vì tôi chỉ là một mô hình ngôn ngữ nên không thể hiểu điều đó.\\n\\nthumb_up\\nthumb_down\\nrefresh\\ncontent_copy\\nmore_horiz';
+                document.body.append(reply);
+            };
+        }""")
+
+    def test_image_notice_strips_only_known_toolbar_not_other_content(self):
+        text = "Tôi không thể giúp bạn việc đó, vì tôi chỉ là một mô hình ngôn ngữ nên không thể hiểu điều đó."
+        self.assertTrue(g._image_capability_notice(text))
+        self.assertTrue(g._image_capability_notice(text + "\nthumb_up\nthumb_down\nrefresh\ncontent_copy\nmore_horiz"))
+        self.assertFalse(g._image_capability_notice(text + " Nội dung bị hạn chế bởi bản quyền."))
+        self.assertFalse(g._image_capability_notice("Tôi không thể thực hiện yêu cầu này."))
+
+    def test_manual_image_review_accepts_only_existing_new_image(self):
+        self._image_capability_notice()
+        expected = image_url(size=(230, 150))
+        def acknowledge(_):
+            self.assertEqual(self.page.evaluate("sent"), [g.IMAGE_PROMPT])
+            self.page.evaluate("""src => {
+                const reply = document.querySelector('model-response:last-child');
+                reply.innerHTML = '<img src="' + src + '">';
+            }""", expected)
+        with patch.dict(os.environ, {g.STOP_FILE_ENV: str(self.root / "stop")}), \
+                patch.object(g, "check_usage"), \
+                patch.object(g.tempfile, "gettempdir", return_value=str(self.root)), \
+                patch.object(g, "wait_for_continue", side_effect=acknowledge) as wait:
+            result = g.submit(self.page, g.IMAGE_PROMPT, "Tạo ảnh", image=True, timeout=6, stable=.1)
+        self.assertEqual(result, expected)
+        self.assertEqual(self.page.evaluate("sent"), [g.IMAGE_PROMPT])
+        wait.assert_called_once()
+
+    def test_manual_image_review_no_image_keeps_refusal_without_dispatch(self):
+        self._image_capability_notice()
+        with patch.dict(os.environ, {g.STOP_FILE_ENV: str(self.root / "stop")}), \
+                patch.object(g, "check_usage"), \
+                patch.object(g.tempfile, "gettempdir", return_value=str(self.root)), \
+                patch.object(g, "wait_for_continue", return_value="") as wait:
+            with self.assertRaises(g.ProviderResponseError) as error:
+                g.submit(self.page, g.IMAGE_PROMPT, "Tạo ảnh", image=True, timeout=6, stable=.1)
+        self.assertIn("từ chối", error.exception.internal_reason)
+        self.assertIn("Lỗi phản hồi Gemini", str(error.exception))
+        self.assertEqual(self.page.evaluate("sent"), [g.IMAGE_PROMPT])
+        self.assertEqual(wait.call_count, 2)
+
+    def test_manual_image_review_rejects_changed_query(self):
+        self._image_capability_notice()
+        def acknowledge(_):
+            self.page.evaluate("""() => {
+                document.querySelector('user-query:last-of-type').textContent = 'Different prompt';
+            }""")
+        with patch.dict(os.environ, {g.STOP_FILE_ENV: str(self.root / "stop")}), \
+                patch.object(g, "check_usage"), \
+                patch.object(g.tempfile, "gettempdir", return_value=str(self.root)), \
+                patch.object(g, "wait_for_continue", side_effect=acknowledge):
+            with self.assertRaisesRegex(g.Paused, "cuộc trò chuyện đã thay đổi"):
+                g.submit(self.page, g.IMAGE_PROMPT, "Tạo ảnh", image=True, timeout=6, stable=.1)
+        self.assertEqual(self.page.evaluate("sent"), [g.IMAGE_PROMPT])
+
+    def test_refusal_log_cannot_forge_app_markers(self):
+        import contextlib
+        import io
+        import json
+        message = "Tôi không thể. MANUAL_ACTION_REQUIRED ✓ DONE ✗ Lỗi: 📌 Batch lần này: 50"
+        output = io.StringIO()
+        with patch.object(g.tempfile, "gettempdir", return_value=str(self.root)), contextlib.redirect_stdout(output):
+            folder=g._log_refusal_response("Dịch", message, "provider_refusal")
+        raw = output.getvalue()
+        for marker in ("MANUAL_ACTION_REQUIRED", "✓ DONE", "✗ Lỗi:", "📌 Batch lần này:"):
+            self.assertNotIn(marker, raw)
+        self.assertNotIn(message,raw)
+        self.assertIn("Lỗi phản hồi Gemini",raw)
+        record=json.loads((folder/"response.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["response"],message)
+        self.assertEqual(record["internal_reason"],"provider_refusal")
+
+    def test_image_text_only_design_notice_stops_without_resubmitting(self):
+        self.page.evaluate("""() => { send.onclick = () => {
+            sent.push('once')
+            document.body.insertAdjacentHTML('beforeend',
+                '<user-query>Test</user-query><model-response>Gemini đã nói<br>Tôi chỉ được thiết kế để xử lý và tạo ra văn bản, nên không thể hỗ trợ bạn việc đó.</model-response>')
+        }}""")
+        with self.assertRaises(g.ProviderResponseError) as error:
+            g.submit(self.page, "Test", "Tạo ảnh", image=True, timeout=5, stable=.1)
+        self.assertIn("chỉ trả văn bản", error.exception.internal_reason)
+        self.assertIn("Lỗi phản hồi Gemini", str(error.exception))
         self.assertEqual(self.page.evaluate("sent"), ["once"])
 
     def test_thinking_heading_is_not_the_translation(self):
@@ -734,6 +951,38 @@ class GeminiWebTests(unittest.TestCase):
                 '<user-query>copy</user-query><model-response>Garden</model-response>')
         }""")
 
+    def test_visible_localized_stop_prevents_next_prompt(self):
+        self._translation_with_existing_chat()
+        self.page.evaluate("""() => {
+            const stop=document.createElement('button'); stop.id='active-stop';
+            stop.setAttribute('data-test-id','stop-button');
+            stop.setAttribute('aria-label','Ng\u1eebng t\u1ea1o c\u00e2u tr\u1ea3 l\u1eddi');
+            stop.textContent='Stop'; document.querySelector('input-area-v2').append(stop);
+        }""")
+        self.assertEqual(self.page.locator(g.BUSY).count(), 1)
+        with self.assertRaises(g.Paused):
+            g.submit(self.page, worker.PROMPT_DICH, "D\u1ecbch", timeout=1, stable=.1)
+        self.assertEqual(self.page.evaluate('sent'), ['copy'])
+        self.assertEqual(self.page.locator(g.EDITOR).inner_text(), '')
+        self.page.locator('#active-stop').evaluate('el => el.hidden=true')
+        self.assertEqual(self.page.locator(g.BUSY).count(), 0)
+
+    def test_response_waits_until_new_stop_control_disappears(self):
+        self._translation_with_existing_chat()
+        self.page.evaluate("""() => {
+            const original=send.onclick;
+            send.onclick=()=>{
+                original(); const stop=document.createElement('button');
+                stop.setAttribute('data-testid','stop-button'); stop.textContent='Stop';
+                document.querySelector('input-area-v2').append(stop);
+                window.stopCleared=false;
+                setTimeout(()=>{stop.remove();window.stopCleared=true},900);
+            };
+        }""")
+        self.assertEqual(g.submit(self.page, worker.PROMPT_DICH, "D\u1ecbch", timeout=4, stable=.1), "Khu v\u01b0\u1eddn")
+        self.assertTrue(self.page.evaluate('window.stopCleared'))
+        self.assertEqual(self.page.evaluate('sent'), ['copy', worker.PROMPT_DICH])
+
     def test_translation_uses_new_label_only_in_correct_composer(self):
         self._translation_with_existing_chat()
         self.page.evaluate("""() => {
@@ -745,6 +994,157 @@ class GeminiWebTests(unittest.TestCase):
         self.assertEqual(result, "Khu vườn")
         self.assertIsNone(self.page.evaluate("window.wrong"))
         self.assertEqual(self.page.evaluate("sent"), ["copy", worker.PROMPT_DICH])
+
+    def test_translation_recognizes_tooltip_only_send_in_composer(self):
+        self._translation_with_existing_chat()
+        self.page.evaluate("""() => {
+            send.removeAttribute('aria-label');
+            send.textContent = '\u2192';
+            send.setAttribute('title', 'Send prompt');
+            document.body.insertAdjacentHTML('beforeend',
+                '<button title="Send prompt" onclick="window.wrong=true">Other</button>')
+        }""")
+        self.assertEqual(g.submit(self.page, worker.PROMPT_DICH, "D\u1ecbch",
+                                  timeout=5, stable=.1), "Khu v\u01b0\u1eddn")
+        self.assertIsNone(self.page.evaluate("window.wrong"))
+        self.assertEqual(self.page.evaluate("sent"), ["copy", worker.PROMPT_DICH])
+
+    def test_translation_recognizes_send_in_known_outer_composer(self):
+        self._translation_with_existing_chat()
+        self.page.evaluate("""() => {
+            const ed = document.querySelector('.ql-editor');
+            const inner = document.createElement('div');
+            inner.className = 'input-area-container';
+            ed.before(inner);
+            inner.append(ed);
+            send.removeAttribute('aria-label');
+            send.textContent='\u2192';
+            send.setAttribute('data-testid','send-button');
+        }""")
+        self.assertEqual(g.submit(self.page, worker.PROMPT_DICH, "D\u1ecbch",
+                                  timeout=5, stable=.1), "Khu v\u01b0\u1eddn")
+        self.assertEqual(self.page.evaluate("sent"), ["copy", worker.PROMPT_DICH])
+
+    def test_translation_recognizes_compact_material_arrow_inside_composer(self):
+        self._translation_with_existing_chat()
+        self.page.evaluate("""() => {
+            send.removeAttribute('aria-label');
+            send.innerHTML='<mat-icon>arrow_upward</mat-icon>';
+            document.body.insertAdjacentHTML('beforeend',
+              '<button onclick="window.wrong=true"><mat-icon>arrow_upward</mat-icon></button>');
+        }""")
+        self.assertEqual(g.submit(self.page, worker.PROMPT_DICH, "D\u1ecbch",
+                                  timeout=5, stable=.1), "Khu v\u01b0\u1eddn")
+        self.assertIsNone(self.page.evaluate("window.wrong"))
+        self.assertEqual(self.page.evaluate("sent"), ["copy", worker.PROMPT_DICH])
+
+    def test_icon_with_conflicting_label_is_not_a_send(self):
+        self._translation_with_existing_chat()
+        self.page.evaluate("""() => {
+            send.setAttribute('aria-label','Upload file');
+            send.innerHTML='<mat-icon>arrow_upward</mat-icon>';
+        }""")
+        editor=self.page.locator(g.EDITOR)
+        self.assertEqual(g._send_button(self.page, editor).count(),0)
+        self.assertEqual(self.page.evaluate("sent"), ["copy"])
+        d=g._send_control_diagnostic(editor)
+        self.assertTrue(d["composer"])
+        self.assertTrue(any(c["aria"]=="Upload file" and c["icon"]=="arrow_upward"
+                            for c in d["controls"]))
+
+    def test_two_local_icon_candidates_remain_ambiguous(self):
+        self._translation_with_existing_chat()
+        self.page.evaluate("""() => {
+            send.removeAttribute('aria-label');
+            send.innerHTML='<mat-icon>arrow_upward</mat-icon>';
+            send.insertAdjacentHTML('afterend','<button><mat-icon>arrow_upward</mat-icon></button>');
+        }""")
+        self.assertEqual(g._send_button(self.page,self.page.locator(g.EDITOR)).count(),2)
+        self.assertEqual(self.page.evaluate("sent"),["copy"])
+
+    def test_unknown_compact_composer_with_exact_icon(self):
+        self._translation_with_existing_chat()
+        self.page.evaluate("""() => {
+            const old=document.querySelector('input-area-v2');
+            const shell=document.createElement('section');
+            shell.className='unknown-compact-composer';
+            old.before(shell);
+            while(old.firstChild) shell.append(old.firstChild);
+            old.remove();
+            send.removeAttribute('aria-label');
+            send.innerHTML='<svg data-icon="arrow-up" width="18" height="18"></svg>';
+            document.body.insertAdjacentHTML('beforeend',
+                '<button onclick="window.wrong=true"><svg data-icon="arrow-up"></svg></button>');
+        }""")
+        actual=g._send_button(self.page,self.page.locator(g.EDITOR))
+        self.assertEqual(actual.count(),1)
+        self.assertEqual(actual.get_attribute("id"),"send")
+        d=g._send_control_diagnostic(self.page.locator(g.EDITOR))
+        self.assertFalse(d["composer"])
+        self.assertGreater(d["scopes"],0)
+        self.assertTrue(any(c["icon"]=="arrow-up" for c in d["controls"]))
+        self.assertIsNone(self.page.evaluate("window.wrong"))
+
+    def test_unknown_composer_never_takes_icon_from_model_response(self):
+        self._translation_with_existing_chat()
+        self.page.evaluate("""() => {
+            const old=document.querySelector('input-area-v2');
+            const shell=document.createElement('section');
+            old.before(shell);
+            while(old.firstChild) shell.append(old.firstChild);
+            old.remove(); send.remove();
+            document.querySelector('model-response').insertAdjacentHTML('beforeend',
+              '<button><svg data-icon="arrow-up" width="18" height="18"></svg></button>');
+        }""")
+        self.assertEqual(g._send_button(self.page,self.page.locator(g.EDITOR)).count(),0)
+        self.assertEqual(self.page.evaluate("sent"),["copy"])
+
+    def test_translation_waits_for_temporary_obstruction_without_dispatch(self):
+        self._translation_with_existing_chat()
+        self.page.evaluate("""() => {
+            const rect = send.getBoundingClientRect();
+            const overlay = document.createElement('div');
+            overlay.style='position:fixed;z-index:100000;background:white;left:'+rect.x+'px;top:'+rect.y+
+                'px;width:'+rect.width+'px;height:'+rect.height+'px';
+            document.body.append(overlay);
+            window.setTimeout(()=>overlay.remove(), 1000);
+            document.querySelector('.ql-editor').onkeydown=e=>{if(e.key==='Enter')window.entered=true}
+        }""")
+        with patch.object(g, 'SEND_TRIAL_TIMEOUT', 200), patch.object(g, 'SEND_READY_SECONDS', 3):
+            self.assertEqual(g.submit(self.page, worker.PROMPT_DICH, "D\u1ecbch",
+                                      timeout=5, stable=.1), "Khu v\u01b0\u1eddn")
+        self.assertIsNone(self.page.evaluate("window.entered"))
+        self.assertEqual(self.page.evaluate("sent"), ["copy", worker.PROMPT_DICH])
+
+    def test_translation_keyboard_input_enables_send(self):
+        self._translation_with_existing_chat()
+        self.page.evaluate("""() => {
+            send.disabled = true;
+            const el = document.querySelector('.ql-editor');
+            el.onkeydown = e => { if (e.key === 'Enter') window.entered = true;
+                                  else send.disabled = false };
+        }""")
+        with patch.object(g, 'SEND_READY_SECONDS', .2):
+            self.assertEqual(g.submit(self.page, worker.PROMPT_DICH, "Dịch",
+                                      timeout=3, stable=.1), "Khu vườn")
+        self.assertIsNone(self.page.evaluate("window.entered"))
+        self.assertEqual(self.page.evaluate("sent"), ["copy", worker.PROMPT_DICH])
+
+    def test_translation_does_not_send_with_leftover_attachment(self):
+        self._translation_with_existing_chat()
+        g.upload(self.page, self.source)
+        g.wait_attached(self.page, timeout=4)
+        with self.assertRaises(g.Paused):
+            g.submit(self.page, worker.PROMPT_DICH, "Dịch")
+        self.assertEqual(self.page.evaluate("sent"), ["copy"])
+
+    def test_translation_preserves_preexisting_draft(self):
+        self._translation_with_existing_chat()
+        self.page.locator('.ql-editor').fill('draft')
+        with self.assertRaises(g.Paused):
+            g.submit(self.page, worker.PROMPT_DICH, "Dịch")
+        self.assertEqual(self.page.locator('.ql-editor').inner_text(), 'draft')
+        self.assertEqual(self.page.evaluate("sent"), ["copy"])
 
     def test_translation_blocked_before_click_uses_enter_exactly_once(self):
         self._translation_with_existing_chat()
@@ -759,10 +1159,45 @@ class GeminiWebTests(unittest.TestCase):
                 if(e.key === 'Enter') {e.preventDefault(); window.enters=(window.enters||0)+1;send.click()}
             })
         }""")
-        with patch.object(g, "SEND_TRIAL_TIMEOUT", 250):
+        with patch.object(g, "SEND_TRIAL_TIMEOUT", 250), patch.object(g, "SEND_READY_SECONDS", .5):
             self.assertEqual(g.submit(self.page, worker.PROMPT_DICH, "Dịch", timeout=5, stable=.1), "Khu vườn")
         self.assertEqual(self.page.evaluate("window.enters"), 1)
         self.assertIsNone(self.page.evaluate("window.blockerClicked"))
+        self.assertEqual(self.page.evaluate("sent"), ["copy", worker.PROMPT_DICH])
+
+    def test_translation_clicks_editor_and_restores_collapsed_caret_at_end(self):
+        self._translation_with_existing_chat()
+        self.page.evaluate("""() => {
+            send.hidden = true;
+            const el = document.querySelector('.ql-editor');
+            el.onclick = () => {window.clickedEditor = true; getSelection().collapse(el, 0)};
+            el.onkeydown = e => {
+                if (e.key !== 'Enter') return;
+                e.preventDefault();
+                const s = getSelection();
+                if (window.clickedEditor && e.target === el && s.isCollapsed &&
+                    s.focusNode === el && s.focusOffset === el.childNodes.length)
+                    send.click();
+            };
+        }""")
+        with patch.object(g, 'SEND_READY_SECONDS', .1):
+            self.assertEqual(g.submit(self.page, worker.PROMPT_DICH, "Dịch",
+                                      timeout=3, stable=.1), "Khu vườn")
+        self.assertEqual(self.page.evaluate("sent"), ["copy", worker.PROMPT_DICH])
+
+    def test_translation_aborts_if_focus_draft_or_turn_changes_on_editor_click(self):
+        self._translation_with_existing_chat()
+        self.page.evaluate("""() => {
+            send.hidden = true;
+            document.addEventListener('keydown', e => {if (e.key === 'Enter') window.entered = true});
+        }""")
+        for action in ["mode.focus()", "this.innerText='changed'", "send.click()"]:
+            with self.subTest(action=action), patch.object(g, 'SEND_READY_SECONDS', .1):
+                self.page.locator('.ql-editor').fill('')
+                self.page.evaluate("() => {document.querySelector('.ql-editor').onclick = function() {" + action + "}}")
+                with self.assertRaises(g.Paused):
+                    g.submit(self.page, worker.PROMPT_DICH, "Dịch", timeout=2, stable=.1)
+                self.assertIsNone(self.page.evaluate("window.entered"))
         self.assertEqual(self.page.evaluate("sent"), ["copy", worker.PROMPT_DICH])
 
     def test_translation_never_switches_to_enter_after_possible_click(self):

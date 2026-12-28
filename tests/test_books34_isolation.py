@@ -195,9 +195,26 @@ class ComposerTests(unittest.TestCase):
     def fixture(self,extra='',editor='<div class="ProseMirror" role="textbox" contenteditable="true" style="min-height:30px"></div>'):
         self.show('<main><form><div>'+extra+'</div>'+editor+'</form></main>')
 
+    def test_sturm_streamed_chip(self):
+        from books3_upload_receipt import UploadReceipt
+        path = Path(self.temp.name)/'sample.png'
+        path.write_bytes(image_bytes())
+        self.fixture('<input type="file"><div class="composer-attachment-surface"><img src="'+image_url()+'"></div><button aria-label="Send prompt">Send</button>')
+        receipt = UploadReceipt(self.page,path)
+        self.addCleanup(receipt.close)
+        self.page._book3_receipt=receipt
+        self.page.locator('input').set_input_files(str(path))
+        self.assertEqual(composer.inspect(self.page)['attachment_state'],'unconfirmed')
+        receipt.stream_closed=True
+        self.assertEqual(composer.inspect(self.page)['attachment_state'],'unconfirmed')
+        receipt.matched=True
+        self.assertEqual(composer.inspect(self.page)['attachment_state'],'ready')
+        self.page.locator('img').evaluate('img=>img.replaceWith(img.cloneNode())')
+        self.assertEqual(composer.inspect(self.page)['attachment_state'],'unconfirmed')
+
     def test_hidden_editor_attachment_then_prompt_ready_and_fill(self):
         self.show('<textarea id="prompt-textarea" style="display:none">hidden</textarea><main><form>'
-                  '<div><img src="'+image_url()+'"><button aria-label="Cancel upload">Cancel</button></div>'
+                  '<div data-upload-status="completed"><img src="'+image_url()+'"><button aria-label="Remove attachment">Remove</button></div>'
                   '<div><div class="ProseMirror" contenteditable="true" style="height:30px"></div></div></form></main>')
         self.assertTrue(worker.wait_upload_attached(self.page,3))
         self.assertTrue(worker.wait_prompt_ready(self.page,3))
@@ -237,7 +254,7 @@ class ComposerTests(unittest.TestCase):
         self.fixture('<div data-testid="attachment" aria-busy="true"><img src="'+image_url()+'"></div>')
         def advance(seconds):
             self.clock+=seconds
-            if self.clock==1:self.page.locator('[data-testid="attachment"]').evaluate("el=>el.removeAttribute('aria-busy')")
+            if self.clock==1:self.page.locator('[data-testid="attachment"]').evaluate("el=>{el.removeAttribute('aria-busy');el.dataset.uploadStatus='completed'}")
         with patch.object(worker,'sleep',side_effect=advance):self.assertTrue(worker.wait_upload_attached(self.page,3))
         self.assertEqual(self.clock,1)
         self.page.locator('.ProseMirror').evaluate("el=>el.outerHTML='<div id=\"prompt-textarea\" contenteditable=\"true\" style=\"height:30px\"></div>'")
@@ -257,7 +274,7 @@ class ComposerTests(unittest.TestCase):
                   '<div contenteditable="true" style="height:30px"></div><button data-testid="send-button">Send</button></form>')
         self.page.evaluate("() => {window.sent=0;document.querySelector('button').onclick=e=>{e.preventDefault();window.sent++};}")
         image=Path(self.temp.name)/'sample.png';image.write_bytes(image_bytes())
-        worker.upload_image(self.page,image)
+        worker.upload_image(self.page,image,service='chatgpt')
         self.assertEqual(self.page.locator('#wrong').evaluate('el=>el.files.length'),0)
         self.assertEqual(self.page.locator('#upload-files').evaluate('el=>el.files.length'),1)
         worker.fill_prompt_box(self.page,'test');worker.clear_prompt_box(self.page)
