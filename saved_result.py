@@ -46,7 +46,7 @@ def live_files(cfg, home, image, *, published):
 
 
 def _bound_files(cfg, home, image, *, published, live=False):
-    require(cfg.get('service') == 'gemini' and cfg.get('fixed_canvas_enabled') is True)
+    require(cfg.get('service') == 'gemini')
     account = cfg['active_gemini_account_id']
     a, = [x for x in cfg['gemini_accounts'] if x['id'] == account]
     email = '' if live else a['verified_email'].strip().casefold()

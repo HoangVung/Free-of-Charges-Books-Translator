@@ -118,14 +118,15 @@ class WebApiTests(unittest.TestCase):
             self.assertEqual(len(self.factory.calls),1)
 
     def test_saved_offer_after_save_and_provider_change(self):
-        self.api.settings.update(service='gemini',fixed_canvas_enabled=True)
-        with patch('saved_result.offer',side_effect=lambda cfg,home:'15_015.jpg' if cfg['fixed_canvas_enabled'] else ''):
+        self.api.settings.update(service='gemini')
+        folder = self.api.settings['download_folder']
+        with patch('saved_result.offer',side_effect=lambda cfg,home:'15_015.jpg' if cfg['download_folder']==folder else ''):
             self.assertEqual(self.api._snapshot()['saved_result'],'15_015.jpg')
-            result=self.api.save_settings({'fixed_canvas_enabled':False})
+            result=self.api.save_settings({'download_folder':str(self.settings_path.parent/'other-output')})
             self.assertTrue(result['ok'],result)
             self.assertEqual(result['data']['saved_result'],'')
             self.assertFalse(self.api.start_batch('download_only')['ok'])
-            self.api.settings.update(service='chatgpt',fixed_canvas_enabled=True)
+            self.api.settings.update(service='chatgpt',download_folder=folder)
             self.assertFalse(self.api.start_batch('download_only')['ok'])
             self.assertFalse(self.factory.calls)
 
@@ -304,7 +305,7 @@ class WebApiTests(unittest.TestCase):
             if not name.startswith("_") and callable(getattr(self.api, name))
         }
         self.assertEqual(public, {
-            "add_account", "cancel_auto_next", "choose_folder", "choose_layout_profile", "full_reflow_saved", "clear_log", "close_window",
+            "add_account", "cancel_auto_next", "choose_folder", "full_reflow_saved", "clear_log", "close_window",
             "continue_manual_intervention", "copy_log", "export_log", "get_initial_state",
             "get_platform_capabilities", "list_accounts", "login_account", "minimize_window",
             "open_output_folder", "remove_account", "rename_account", "run_auto_next_now",
@@ -316,7 +317,7 @@ class WebApiTests(unittest.TestCase):
         bridge = WebBridge(self.api)
         public = {name for name in dir(bridge) if not name.startswith("_")}
         self.assertEqual(public, {
-            "add_account", "cancel_auto_next", "choose_folder", "choose_layout_profile", "full_reflow_saved", "clear_log", "close_window",
+            "add_account", "cancel_auto_next", "choose_folder", "full_reflow_saved", "clear_log", "close_window",
             "continue_manual_intervention", "copy_log", "export_log", "get_initial_state",
             "get_platform_capabilities", "list_accounts", "login_account", "minimize_window",
             "open_output_folder", "remove_account", "rename_account", "run_auto_next_now",

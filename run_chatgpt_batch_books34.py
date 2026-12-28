@@ -384,7 +384,7 @@ def output_file_exists(img):
         output_path = os.path.join(DOWNLOAD_FOLDER, output_name)
 
         canvas = fixed_canvas.active_plan()
-        return canvas.final_exists(output_path) if canvas else is_valid_image_file(output_path)
+        return canvas.completed(output_path) if canvas else is_valid_image_file(output_path)
     except Exception:
         return False
 
@@ -1975,22 +1975,10 @@ def process_one(page, image_indices, img):
     if (canvas.final_exists(save_path) if canvas else is_valid_image_file(save_path)):
         write_progress(index, img.name, save_name, "done", report)
         print("✓ DONE")
-        layout_report = None
-        if SERVICE == "chatgpt" and os.environ.get("BATCH_LAYOUT_PROFILE"):
-            # Optional local post-processing runs only after translation is done.
-            try:
-                from layout_pipeline import process_download_safely
-                layout_report = process_download_safely(img, save_path, os.environ["BATCH_LAYOUT_PROFILE"])
-            except Exception as exc:
-                # Never retry ChatGPT because an optional layout step failed.
-                try:
-                    print(f"[layout] Post-processing unavailable; downloaded image retained ({type(exc).__name__})")
-                except Exception:
-                    pass
         if evidence_session is not None:
             try:
                 from translation_evidence import finalize_safely
-                finalize_safely(evidence_session, img, save_path, layout_report)
+                finalize_safely(evidence_session, img, save_path)
             except Exception:
                 pass
     else:
@@ -2355,7 +2343,7 @@ def run_guarded():
             sources = get_images()
             validate_output_names(sources, get_output_name)
             claim_output(settings)
-            plan = fixed_canvas.configure(settings, IMAGE_FOLDER, DOWNLOAD_FOLDER, sources, SERVICE, print)
+            plan = fixed_canvas.configure(settings, IMAGE_FOLDER, DOWNLOAD_FOLDER, sources, print)
             with fixed_canvas.scope(plan):
                 return main()
     except fixed_canvas.CanvasError as exc:
