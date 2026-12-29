@@ -16,7 +16,7 @@ from desktop_controller import ProcessLaunch
 
 
 FORM_KEYS = {
-    "expected_workspace", "workspace_account_id",
+    "expected_workspace", "workspace_account_id", "identity_mode", "declared_email",
     "image_folder",
     "download_folder",
     "profile_dir",
@@ -157,6 +157,10 @@ def _account_list(settings, key):
                     raise ValueError("Invalid expected_workspace")
                 if expected:
                     account["expected_workspace"] = expected
+                from profile_identity import valid_declared_identity
+                if valid_declared_identity(raw, profile_dir):
+                    for field in ("identity_mode", "declared_email", "declared_workspace", "declared_profile_dir"):
+                        account[field] = raw[field]
                 if (raw.get("verified_profile_dir") == profile_dir and
                         raw.get("verified_workspace_type") in ("Personal", "Business")):
                     account["verified_workspace_type"] = raw["verified_workspace_type"]
@@ -259,6 +263,12 @@ def apply_form_settings(current: dict[str, Any], payload: Any, data_dir: Path) -
     updated = {**deepcopy(current), **payload}
     expected = updated.pop("expected_workspace", None)
     bound_id = updated.pop("workspace_account_id", None)
+    mode = updated.pop("identity_mode", None)
+    declared_email = updated.pop("declared_email", None)
+    if mode is not None and (updated["service"] != "chatgpt" or mode not in ("auto", "manual")):
+        raise ValueError("Invalid identity mode")
+    if declared_email is not None and mode is None:
+        raise ValueError("Declared email requires identity mode")
     if expected is not None and (updated["service"] != "chatgpt" or expected not in ("", "Personal", "Business")):
         raise ValueError("Invalid expected_workspace")
     updated["browser_channel"] = "bundled"  # compatibility with old UI payloads
@@ -267,15 +277,38 @@ def apply_form_settings(current: dict[str, Any], payload: Any, data_dir: Path) -
     profile = str(payload.get("profile_dir", "")).strip()
     if updated["service"] == "chatgpt":
         account = get_active_chatgpt_account(updated, data_dir)
-        if expected is not None:
+        if expected is not None or mode is not None:
             if bound_id != account["id"]:
                 raise ValueError("Workspace selection belongs to another account")
+        if expected is not None:
             if expected:
                 account["expected_workspace"] = expected
             else:
                 account.pop("expected_workspace", None)
+        old_profile = account["profile_dir"]
         if profile:
             account["profile_dir"] = profile
+        manual_fields = ("identity_mode", "declared_email", "declared_workspace", "declared_profile_dir")
+        if account["profile_dir"] != old_profile:
+            # Never silently bind the previous declaration to a different profile.
+            for field in manual_fields:
+                account.pop(field, None)
+        elif mode == "manual":
+            from profile_identity import EMAIL
+            email = (declared_email or "").strip().lower()
+            if len(email) > 254 or not EMAIL.fullmatch(email):
+                raise ValueError("Enter a valid email address for this profile")
+            if account.get("expected_workspace") not in ("Personal", "Business"):
+                raise ValueError("Choose Personal or Business for this profile")
+            account.update(identity_mode="manual", declared_email=email,
+                           declared_workspace=account["expected_workspace"],
+                           declared_profile_dir=account["profile_dir"])
+        elif mode == "auto":
+            for field in manual_fields:
+                account.pop(field, None)
+        elif account.get("declared_workspace") != account.get("expected_workspace"):
+            for field in manual_fields:
+                account.pop(field, None)
         updated["profile_dir"] = account["profile_dir"]
     else:
         if profile:
@@ -325,12 +358,10 @@ def build_process_launch(
     validate_profiles(settings)
     settings["profile_dir"] = profile
 
-    variant = "books34" if session_id in {"book-3", "book-4"} and service == "chatgpt" else "stable"
+    # Slot IDs isolate configuration/checkpoints, not translation behavior.
     env = dict(environ or os.environ)
     env["BATCH_BOOK_ID"] = session_id
     env.pop("BATCH_TRANSLATOR_WORKER_VARIANT", None)
-    if variant == "books34":
-        env["BATCH_TRANSLATOR_WORKER_VARIANT"] = variant
     # Never inherit a snapshot belonging to the process that launched this UI.
     env.pop("BATCH_TRANSLATOR_SETTINGS_FILE", None)
     if settings_file is not None:
@@ -357,7 +388,7 @@ def build_process_launch(
         dll_dirs = [app_dir, python_dir, python_dir / "DLLs"]
         env["PATH"] = os.pathsep.join([str(path) for path in dll_dirs if path.exists()] + [env.get("PATH", "")])
 
-    script = "run_chatgpt_batch_books34.py" if variant == "books34" else "run_chatgpt_batch.py"
+    script = "run_chatgpt_batch.py"
     command = [executable, "--worker"] if frozen else [executable, "-u", str(app_dir / script)]
     creationflags = subprocess_creationflags(os_name)
     return ProcessLaunch(command, str(app_dir), env, creationflags)

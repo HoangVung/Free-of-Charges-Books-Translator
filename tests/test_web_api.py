@@ -180,6 +180,28 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual((env["SERVICE"], env["RUN_MODE"]), ("gemini", "login"))
         self.assertEqual(env["PROFILE_DIR"], self.api.settings["gemini_profile_dir"])
 
+    def test_manual_identity_save_and_launch_snapshot(self):
+        self.api.settings["service"] = "chatgpt"
+        account = self.api._accounts()[0]
+        key = account["id"]
+        payload = {"workspace_account_id": key, "expected_workspace": "Business",
+                   "identity_mode": "manual", "declared_email": "owner@example.invalid"}
+        response = self.api.save_settings(payload)
+        self.assertTrue(response["ok"], response)
+        saved = load_settings(self.settings_path, make_default_settings(self.data_dir))
+        row = saved["chatgpt_accounts"][0]
+        self.assertEqual(row["declared_email"], "owner@example.invalid")
+        self.assertEqual(row["declared_workspace"], "Business")
+        self.assertNotIn("verified_email", row)
+        self.assertEqual(row["declared_profile_dir"], account["profile_dir"])
+        self.assertFalse(self.api.save_settings({**payload, "workspace_account_id": "other"})["ok"])
+        self.assertFalse(self.api.save_settings({**payload, "declared_email": "bad"})["ok"])
+        self.assertFalse(self.api.save_settings({**payload, "service": "gemini"})["ok"])
+        self.assertTrue(self.api.login_account(key)["ok"])
+        env = self.factory.calls[-1][1]["env"]
+        self.assertEqual((env["SERVICE"], env["RUN_MODE"], env["PROFILE_DIR"]),
+                         ("chatgpt", "login", account["profile_dir"]))
+
     def test_workspace_binding_and_observation_are_separate(self):
         self.api.settings["service"] = "chatgpt"
         account = self.api._accounts()[0]

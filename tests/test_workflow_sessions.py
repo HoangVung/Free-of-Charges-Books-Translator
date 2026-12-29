@@ -85,7 +85,7 @@ class WorkflowTests(unittest.TestCase):
             api._dispatch_once()
             api.controller.schedule_auto_next()
             self.assertTrue(self.bridge.run_auto_next_now(key)['ok'])
-            self.assertEqual(self.factories[key].calls[-1][1]['env']['BATCH_TRANSLATOR_WORKER_VARIANT'],'books34')
+            self.assertIsNone(self.factories[key].calls[-1][1]['env'].get('BATCH_TRANSLATOR_WORKER_VARIANT'))
             self.assertTrue(self.bridge.stop_process(key)['ok'])
         for key, before in protected.items():
             api=self.manager.sessions[key]
@@ -365,7 +365,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertTrue(self.bridge.run_auto_next_now(key)["ok"])
                 env = self.factories[key].calls[-1][1]["env"]
                 self.assertEqual(env["PROFILE_DIR"], accounts[key]["profile_dir"])
-                self.assertEqual(env.get("BATCH_TRANSLATOR_WORKER_VARIANT"), "books34" if key in {"book-3", "book-4"} else None)
+                self.assertIsNone(env.get("BATCH_TRANSLATOR_WORKER_VARIANT"))
                 snapshot = json.loads(Path(env["BATCH_TRANSLATOR_SETTINGS_FILE"]).read_text(encoding="utf-8"))
                 self.assertEqual(snapshot["active_chatgpt_account_id"], accounts[key]["id"])
                 self.assertTrue(all(event["session_id"] == key for event in api.sent_events))
@@ -394,7 +394,7 @@ class WorkflowTests(unittest.TestCase):
                     self.assertTrue(result["ok"], result)
                     env = self.factories[key].calls[-1][1]["env"]
                     self.assertEqual(env["RUN_MODE"], mode)
-                    self.assertEqual(env.get("BATCH_TRANSLATOR_WORKER_VARIANT"), "books34" if key in {"book-3", "book-4"} else None)
+                    self.assertIsNone(env.get("BATCH_TRANSLATOR_WORKER_VARIANT"))
                     self.assertEqual(env["DOWNLOAD_FOLDER"], api.settings["download_folder"])
                     self.assertEqual(env["PROFILE_DIR"], api.settings["profile_dir"])
                     for other, count in before.items():

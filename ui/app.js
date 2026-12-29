@@ -308,8 +308,9 @@ function renderAccounts() {
     const option = document.createElement("option");
     option.value = account.id;
     const verified = !!account.profile_dir && account.verified_profile_dir === account.profile_dir;
-    const email = verified && account.verified_email;
-    const workspace = verified && account.verified_workspace;
+    const declared = settings.service === "chatgpt" && account.identity_mode === "manual" && account.declared_profile_dir === account.profile_dir;
+    const email = declared ? account.declared_email + (settings.language === "vi" ? " (nhập tay)" : " (declared)") : verified && account.verified_email;
+    const workspace = declared ? account.declared_workspace : verified && account.verified_workspace;
     const lastChecked = settings.language === "vi" ? "lần kiểm tra cuối" : "last checked";
     option.textContent = [account.name, email, settings.service === "chatgpt" && workspace].filter(Boolean).join(" · ");
     if (verified && account.verified_at) option.title = lastChecked + ": " + new Date(account.verified_at).toLocaleString();
@@ -317,6 +318,13 @@ function renderAccounts() {
     select.append(option);
   });
   const active = accounts.find((item) => item.id === select.value);
+  const boundDraft = active && state.draft?.workspace_account_id === active.id;
+  $("#identity-mode-field").classList.toggle("hidden", settings.service !== "chatgpt");
+  $("#identity-mode").value = settings.service === "chatgpt"
+    ? (boundDraft ? state.draft.identity_mode : active?.identity_mode) || "auto" : "auto";
+  $("#declared-email").value = settings.service === "chatgpt"
+    ? (boundDraft ? state.draft.declared_email : active?.declared_email) || "" : "";
+  $("#declared-email-field").classList.toggle("hidden", settings.service !== "chatgpt" || $("#identity-mode").value !== "manual");
   $("#account-name").value = active?.name || "";
   $("#workspace-field").classList.toggle("hidden", settings.service !== "chatgpt");
   $("#expected-workspace").value = settings.service === "chatgpt"
@@ -333,6 +341,15 @@ function renderIdentity(active, service) {
   const email = valid && active?.verified_email;
   const workspace = valid && active?.verified_workspace;
   const checked = valid && active?.verified_at ? new Date(active.verified_at).toLocaleString() : "";
+  if (service === "chatgpt" && $("#identity-mode").value === "manual") {
+    const declared = $("#declared-email").value.trim();
+    $("#account-email").textContent = declared ? declared + (vi ? " (nhập tay)" : " (declared)") : unknown;
+    $("#account-type").textContent = "ChatGPT";
+    $("#account-identity-status").textContent = vi
+      ? "Email/workspace do người dùng khai báo; chưa xác minh tự động. Phiên đăng nhập và các cảnh báo bảo mật vẫn được kiểm tra."
+      : "Operator-declared email/workspace; not automatically verified. Sign-in and security checks still apply.";
+    return;
+  }
   $("#account-email").textContent = email || unknown;
   $("#account-type").textContent = service === "gemini" ? "Gemini" : "ChatGPT";
   $("#account-identity-status").textContent = [
@@ -349,7 +366,9 @@ function formPayload() {
     profile_dir: $("#profile-folder").value,
     ...($("#service").value === "chatgpt" ? {
       workspace_account_id: state.settings.active_chatgpt_account_id,
-      expected_workspace: $("#expected-workspace").value
+      expected_workspace: $("#expected-workspace").value,
+      identity_mode: $("#identity-mode").value,
+      declared_email: $("#identity-mode").value === "manual" ? $("#declared-email").value : ""
     } : {}),
     batch_size: $("#batch-size").value,
     start_from: $("#start-from").value,
@@ -415,7 +434,7 @@ function renderController() {
   setText($("#strip-book"), $("#active-book").textContent);
   setText($("#strip-state"), `${manual ? t("tab_attention") : t("status_running")} · ${done}/${total}`);
   $$('[data-mode]').forEach((button) => { setProperty(button, "disabled", running || launchPending); });
-  ["expected-workspace", "account-select", "account-name", "account-add", "account-rename", "account-remove", "account-login"].forEach((id) => {
+  ["expected-workspace", "identity-mode", "declared-email", "account-select", "account-name", "account-add", "account-rename", "account-remove", "account-login"].forEach((id) => {
     setProperty($(`#${id}`), "disabled", running || launchPending);
   });
 
@@ -659,6 +678,8 @@ function bind() {
     const active = state.settings[`${service}_accounts`]?.find(item => item.id === state.settings[`active_${service}_account_id`]);
     $("#profile-folder").value = active?.profile_dir || state.settings.gemini_profile_dir;
     $("#expected-workspace").value = active?.expected_workspace || "";
+    $("#identity-mode").value = active?.identity_mode || "auto";
+    $("#declared-email").value = active?.declared_email || "";
     captureDraft();
     renderAccounts();
     delete state.accountNameDraft;
@@ -694,6 +715,15 @@ function bind() {
   ["source-folder", "output-folder", "profile-folder"].forEach((id) => {
     $(`#${id}`).addEventListener("input", updatePathPresentation);
   });
+  $("#identity-mode").addEventListener("change", () => {
+    $("#declared-email-field").classList.toggle("hidden", $("#identity-mode").value !== "manual");
+    renderIdentity(state.settings.chatgpt_accounts?.find(item => item.id === $("#account-select").value), $("#service").value);
+    captureDraft();
+  });
+  $("#declared-email").addEventListener("input", () => {
+    renderIdentity(state.settings.chatgpt_accounts?.find(item => item.id === $("#account-select").value), $("#service").value);
+    captureDraft();
+  });
   $$('#configuration-card input, #configuration-card select, #account-name, #expected-workspace').forEach((node) => {
     node.addEventListener("input", () => captureDraft());
     node.addEventListener("change", () => captureDraft());
@@ -708,7 +738,10 @@ async function accountAction(method, id, name) {
   try {
     const prior = target.settings.chatgpt_accounts?.find(a => a.id === target.settings.active_chatgpt_account_id);
     if (target.draft.service !== target.settings.service ||
-        (target.draft.service === "chatgpt" && target.draft.expected_workspace !== (prior?.expected_workspace || ""))) {
+        (target.draft.service === "chatgpt" && (
+          target.draft.expected_workspace !== (prior?.expected_workspace || "") ||
+          target.draft.identity_mode !== (prior?.identity_mode || "auto") ||
+          target.draft.declared_email !== (prior?.declared_email || "")))) {
       await save(false, target);
     }
     const args = method === "add_account" ? [name] : method === "rename_account" ? [id, name] : [id];

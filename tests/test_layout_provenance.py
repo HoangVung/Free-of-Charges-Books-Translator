@@ -202,7 +202,7 @@ class WorkerHookTests(unittest.TestCase):
                 with patch('translation_evidence.observe_safely',side_effect=RuntimeError('fixture capture failure')) as hook:
                     self.assertTrue(self.function('send_prompt',worker,ns)(object(),PROMPT))
                     self.assertEqual(hook.call_count,2 if enabled=='1' else 0)
-                preparation = [('prepare', PROMPT)] if worker == 'run_chatgpt_batch_books34.py' else []
+                preparation = [('prepare', PROMPT)]
                 self.assertEqual(calls,[('sleep',1),*preparation,'send','confirmed',('sleep',2)])
 
     def test_download_hook_failure_preserves_bytes_and_fetch_count(self):

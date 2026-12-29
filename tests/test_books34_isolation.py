@@ -27,7 +27,7 @@ from test_image_results import image_url, image_bytes
 
 
 class RoutingTests(unittest.TestCase):
-    def test_all_modes_route_only_chatgpt_books34(self):
+    def test_all_modes_route_global_for_all_slots(self):
         for service in ('chatgpt', 'gemini'):
             for book in ('book-1', 'book-2', 'book-3', 'book-4'):
                 for mode in ('main', 'retry', 'force', 'login'):
@@ -37,10 +37,10 @@ class RoutingTests(unittest.TestCase):
                             settings['service'] = service
                             launch = runtime.build_process_launch(settings, mode, app_dir=ROOT,
                                 session_id=book, frozen=frozen, environ={'BATCH_TRANSLATOR_WORKER_VARIANT':'injected'})
-                            special = book in ('book-3','book-4') and service == 'chatgpt'
-                            self.assertEqual(launch.env.get('BATCH_TRANSLATOR_WORKER_VARIANT'), 'books34' if special else None)
+                            self.assertEqual(launch.env.get('BATCH_BOOK_ID'), book)
+                            self.assertIsNone(launch.env.get('BATCH_TRANSLATOR_WORKER_VARIANT'))
                             if not frozen:
-                                self.assertEqual(Path(launch.command[-1]).name, 'run_chatgpt_batch_books34.py' if special else 'run_chatgpt_batch.py')
+                                self.assertEqual(Path(launch.command[-1]).name, 'run_chatgpt_batch.py')
 
     def test_stable_frozen_launch_survives_broken_isolated_import(self):
         stable=Mock(return_value=0)
@@ -57,11 +57,11 @@ class RoutingTests(unittest.TestCase):
                 self.assertEqual(webview_app.run_packaged_worker(),17)
                 isolated.assert_not_called()
             with patch.dict(os.environ, {'BATCH_TRANSLATOR_WORKER_VARIANT':'books34'}):
-                self.assertEqual(webview_app.run_packaged_worker(),23)
+                self.assertEqual(webview_app.run_packaged_worker(),17)
             with patch.dict(os.environ, {'BATCH_TRANSLATOR_WORKER_VARIANT':'bad'}), patch.object(sys,'stderr',io.StringIO()):
                 self.assertEqual(webview_app.run_packaged_worker(),1)
-            self.assertEqual(stable.call_count,1)
-            self.assertEqual(isolated.call_count,1)
+            self.assertEqual(stable.call_count,2)
+            self.assertEqual(isolated.call_count,0)
 
     def test_stable_launch_matches_reviewed_baseline(self):
         # Evidence is external to source; absence is not silently treated as a pass.

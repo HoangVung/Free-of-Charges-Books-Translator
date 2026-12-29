@@ -1,12 +1,16 @@
 """Verify a pinned ChatGPT workspace without selecting accounts or workspaces."""
-from profile_identity import EMAIL, read_chatgpt_menu as _read
+from profile_identity import EMAIL, read_chatgpt_menu as _read, valid_declared_identity
 from worker_control import WorkerStopRequested, check_stop_requested
 
 
 def metadata(raw):
     keys = ("expected_workspace", "verified_email", "verified_workspace",
             "verified_workspace_type", "verified_at", "verified_profile_dir")
-    return {k: raw[k] for k in keys if isinstance(raw.get(k), str)}
+    result = {k: raw[k] for k in keys if isinstance(raw.get(k), str)}
+    if valid_declared_identity(raw, raw.get("profile_dir")):
+        for key in ("identity_mode", "declared_email", "declared_workspace", "declared_profile_dir"):
+            result[key] = raw[key]
+    return result
 
 
 def pinned(cfg):

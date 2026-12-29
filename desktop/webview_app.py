@@ -131,12 +131,10 @@ def run_packaged_worker() -> int:
     try:
         import os
         variant = os.environ.get("BATCH_TRANSLATOR_WORKER_VARIANT", "stable")
-        if variant == "books34":
-            import run_chatgpt_batch_books34 as worker
-        elif variant == "stable":
-            import run_chatgpt_batch as worker
-        else:
+        if variant not in {"stable", "books34"}:
             raise ValueError("Unknown worker variant")
+        # Accept legacy launch metadata, but use identical workflow behavior.
+        import run_chatgpt_batch as worker
         return int(worker.run_guarded() or 0)
     except Exception:
         # The parent owns error reporting. An unhandled exception in a

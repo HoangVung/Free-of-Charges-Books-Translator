@@ -4,7 +4,6 @@ Diagnostics contain structural counts/flags only, never page text, URLs or HTML.
 """
 import json
 import mimetypes
-import os
 import time
 import uuid
 from pathlib import Path
@@ -202,9 +201,15 @@ PROBE = r"""(diagnose=false) => {
 def inspect(page):
     state = page.evaluate('(' + PROBE + ')().state')
     receipt = vars(page).get('_book3_receipt')
-    if receipt is not None and receipt.verify(PROBE, state):
-        state.update(attachment_count=1, attachment_state='ready',
-                     attachment_evidence=['confirmed_web_upload'])
+    if receipt is not None:
+        if receipt.verify(PROBE, state):
+            state.update(attachment_count=1, attachment_state='ready',
+                         attachment_evidence=['confirmed_web_upload'])
+        elif state['preview_count'] and (receipt.failed or receipt.awaiting_readback):
+            # An explicit failed or ambiguous current receipt cannot be hidden by
+            # a visually ready thumbnail or an independently ready UI marker.
+            state.update(attachment_state='unconfirmed',
+                         attachment_evidence=['unconfirmed_web_upload'])
     return state
 
 
@@ -520,12 +525,12 @@ def _click_upload(page, element, image, *, keyboard=False):
 
 def upload(page, image, timeout=20):
     """Resolve related inputs or open the current composer's local file picker."""
-    if os.environ.get("BATCH_BOOK_ID") in ("book-3", "book-4"):
-        from books3_upload_receipt import UploadReceipt
-        previous = vars(page).pop('_book3_receipt', None)
-        if previous is not None:
-            previous.close()
-        page._book3_receipt = UploadReceipt(page, Path(image))
+    # Upload proof belongs to the current page and exact file, never to a book slot.
+    from books3_upload_receipt import UploadReceipt
+    previous = vars(page).pop('_book3_receipt', None)
+    if previous is not None:
+        previous.close()
+    page._book3_receipt = UploadReceipt(page, Path(image))
     deadline = time.monotonic() + timeout
     trigger = before = None
     trigger_attempts = menu_attempts = 0

@@ -6,6 +6,19 @@ from worker_control import check_stop_requested
 
 EMAIL = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
+def valid_declared_identity(account, profile_dir):
+    """An operator declaration is configuration, never provider verification."""
+    email = account.get("declared_email", "")
+    return (isinstance(profile_dir, str) and bool(profile_dir)
+            and account.get("identity_mode") == "manual"
+            and account.get("profile_dir") == profile_dir
+            and account.get("declared_profile_dir") == profile_dir
+            and account.get("declared_workspace") == account.get("expected_workspace")
+            and account.get("expected_workspace") in ("Personal", "Business")
+            and isinstance(email, str) and len(email) <= 254
+            and EMAIL.fullmatch(email) is not None)
+
+
 def _one_email(values):
     matches = {m.group(0).lower() for value in values for m in EMAIL.finditer(value or "")}
     return next(iter(matches)) if len(matches) == 1 else ""
@@ -205,7 +218,15 @@ def inspect_login(page, service, wait_for_continue, wait_signed_in_session, emit
     """Explicit profile inspection always waits for the user, unlike batch login."""
     page.goto("https://gemini.google.com/app" if service == "gemini" else "https://chatgpt.com/", wait_until="domcontentloaded")
     print("\nMANUAL_ACTION_REQUIRED", flush=True)
-    print("Kiem tra/dang nhap tai khoan; mo menu anh dai dien, kiem tra email va workspace (ChatGPT). Sau do bam Tiep tuc trong app.", flush=True)
+    selected = [a for a in accounts if isinstance(a, dict) and a.get("id") == account_id]
+    manual = service == "chatgpt" and len(selected) == 1 and selected[0].get("identity_mode") == "manual"
+    if manual:
+        if not valid_declared_identity(selected[0], profile_dir):
+            print("Cấu hình nhập tay chưa gắn đúng hồ sơ. Dừng để nhập lại email và workspace.", flush=True)
+            return None
+        print("Đăng nhập đúng hồ sơ đã khai báo. Sau đó bấm Tiếp tục; ứng dụng chỉ kiểm tra phiên đăng nhập, không xác minh email/workspace.", flush=True)
+    else:
+        print("Kiem tra/dang nhap tai khoan; mo menu anh dai dien, kiem tra email va workspace (ChatGPT). Sau do bam Tiep tuc trong app.", flush=True)
     # input(prompt) on redirected stdin does not echo the user's newline.
     print(IDENTITY_PROMPT.rstrip(), flush=True)
     wait_for_continue("")
@@ -224,6 +245,18 @@ def inspect_login(page, service, wait_for_continue, wait_signed_in_session, emit
         expected = rows[0].get("expected_workspace", "") if rows else ""
         if expected not in ("", "Business", "Personal"):
             return None
+        if manual:
+            check_stop_requested()
+            ready = wait_signed_in_session(page, **kwargs)
+            if not ready:
+                print("Chưa vào được ChatGPT. Cấu hình nhập tay không thay thế đăng nhập.", flush=True)
+                return None
+            actual_page = page if ready is True else ready
+            from response_reader import stop_on_unusual_activity
+            stop_on_unusual_activity(actual_page)
+            check_stop_requested()
+            print("Phiên đăng nhập sẵn sàng; email/workspace do người dùng khai báo, không xác minh tự động.", flush=True)
+            return actual_page
         open_menu = True
         while True:
             check_stop_requested()

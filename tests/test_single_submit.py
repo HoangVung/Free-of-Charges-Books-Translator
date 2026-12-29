@@ -16,6 +16,7 @@ class SingleSubmitTests(unittest.TestCase):
                 standard, SERVICE="chatgpt", sleep=Mock(), wait_if_cloudflare=Mock(),
                 wait_prompt_ready=Mock(return_value=True), count_submitted_prompt=Mock(return_value=0),
                 safe_click_prompt=Mock(), clear_prompt_box=Mock(), fill_prompt_box=Mock(),
+                prepare_send_button=Mock(),
                 get_prompt_text=Mock(return_value=standard.PROMPT_CHEP_LAI),
                 click_send_button=click, verify_prompt_sent=Mock(return_value=confirmed),
             ):
