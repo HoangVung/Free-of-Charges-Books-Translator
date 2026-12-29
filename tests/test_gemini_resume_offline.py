@@ -1,5 +1,6 @@
 """Offline Gemini recovery contract. No browser, remote requests or persistent profile."""
 import csv
+import hashlib
 import os
 import tempfile
 import unittest
@@ -73,6 +74,8 @@ class View:
         raise AssertionError(expr)
 
     def evaluate(self, expr, **kw):
+        if 'naturalWidth' in expr:
+            return list(FULL.get(self.rows()[0]['src'], (90,90)))
         assert 'currentSrc' in expr
         return self.rows()[0]['src']
 
@@ -91,6 +94,7 @@ class Chat:
         self.send.get_attribute.return_value = None
         self.send.click.side_effect = self.click
         self.after = self.on_reload = self.on_trial = None
+        self.download_listeners = []
         self.reset()
 
     def reset(self):
@@ -167,11 +171,26 @@ class Chat:
         i = max(i for i, r in enumerate(self.rows) if r['query'])
         return View(lambda: self.rows[i+1:])
 
+    def on(self,name,callback):
+        assert name == "download"
+        self.download_listeners.append(callback)
+
+    def remove_listener(self,name,callback):
+        assert name == "download"
+        self.download_listeners.remove(callback)
+
+    def emit_download(self,receipt):
+        for callback in list(self.download_listeners):
+            callback(receipt)
+
     def expect_download(self, **kw):
         def save(path):
             self.saved.append(self.selected)
             Path(path).write_bytes(png(FULL[self.selected]) if self.selected in FULL else b'invalid')
+            self.emit_download(event.value)
         event = MagicMock()
+        event.value.page = self
+        event.value.url = "blob:https://gemini.google.com/offline"
         event.value.save_as.side_effect = save
         return nullcontext(event)
 
@@ -737,7 +756,7 @@ class Recovery(unittest.TestCase):
         doc = MagicMock()
         doc.evaluate.return_value = True
         self.chat.evaluate_handle = MagicMock(return_value=doc)
-        def observe(provider, page, url, email, manual):
+        def observe(provider, page, url, email, manual, diagnostic=None):
             history = tuple((row['query'], row['text'], row.get('alt')) for row in page.rows)
             media = page.rows[-1]['images'][0]
             content = original if media == 'rotated' and rotated_same_content else media
@@ -885,6 +904,176 @@ class Recovery(unittest.TestCase):
         self.assertEqual(len(waits),2)
         action.click.assert_called_once()
         self.assertFalse(self.dest.exists())
+
+
+    def test_completed_download_rotated_uri_exact_receipt_auto_publishes_once(self):
+        self._completed_download_rotation("verified")
+
+    def test_completed_download_rotated_uri_different_pixels_stays_held(self):
+        self._completed_download_rotation("different_pixels")
+
+    def test_completed_download_rotated_uri_different_dimensions_stays_held(self):
+        self._completed_download_rotation("different_dimensions")
+
+    def test_completed_download_rotated_uri_changed_history_stays_held(self):
+        self._completed_download_rotation("history")
+
+    def test_completed_download_rotated_uri_changed_source_stays_held(self):
+        self._completed_download_rotation("source")
+
+    def test_completed_download_rotated_uri_other_page_event_stays_held(self):
+        self._completed_download_rotation("other_page")
+
+    def test_completed_download_rotated_uri_multiple_events_stays_held(self):
+        self._completed_download_rotation("multiple")
+
+    def test_completed_download_rotated_uri_changed_receipt_url_stays_held(self):
+        self._completed_download_rotation("changed_url")
+
+    def test_completed_download_rotated_uri_without_original_pixel_proof_stays_held(self):
+        self._completed_download_rotation("no_proof")
+
+    def test_completed_download_rotated_uri_after_continue_verifies_same_receipt(self):
+        self._completed_download_rotation("continue")
+
+    def test_stable_download_optional_dimensions_missing_retains_old_proof(self):
+        src=self._ready_download()
+        _,observe=self._download_proof_fixture(src)
+        with patch('saved_result.observe',side_effect=observe), \
+             patch.object(g,'_result_dimensions',return_value=None):
+            worker.download_gemini_image(self.chat,self.dest,src)
+        self.assertTrue(self.dest.exists())
+        self.assertFalse(self.chat._download_recovered)
+        self.wait.assert_not_called()
+
+    def _completed_download_rotation(self, scenario):
+        from contextlib import contextmanager
+        src = self._ready_download()
+        sent = list(self.chat.sent)
+        doc, observe = self._download_proof_fixture(src)
+        def observed(provider,page,url,email,manual,diagnostic=None):
+            if scenario=="no_proof":
+                import saved_result
+                raise saved_result.CanvasUnreadable()
+            evidence,history,media=observe(provider,page,url,email,manual)
+            evidence["result"]=hashlib.sha256(Image.new("RGBA",FULL[src],(25,66,173,255)).tobytes()).hexdigest()
+            if scenario=="continue" and media=="rotated" and not self.wait.call_count:
+                raise ValueError("temporary observation unavailable")
+            return evidence,history,media
+        action = MagicMock()
+        @contextmanager
+        def event(**kwargs):
+            e=MagicMock()
+            e.value.page = self.chat if scenario!="other_page" else object()
+            e.value.url = "blob:https://gemini.google.com/offline"
+            def save(path):
+                image = Image.new("RGB", FULL[src] if scenario!="different_dimensions" else (124,192),
+                                  "red" if scenario=="different_pixels" else (25,66,173))
+                image.save(path,format="PNG")
+                self.chat.emit_download(e.value)
+                if scenario=="multiple":
+                    self.chat.emit_download(MagicMock())
+                if scenario=="changed_url":
+                    e.value.url = "blob:https://gemini.google.com/other"
+                self.chat.rows[-1]["images"]=["rotated"]
+                if scenario=="history":
+                    self.chat.rows[1]["text"]="Changed transcription"
+                if scenario=="source":
+                    Path(self.chat._book_source_path).write_bytes(png((140,160)))
+            e.value.save_as.side_effect=save
+            yield e
+        def owner(_):
+            self.assertFalse(self.dest.exists())
+            action.click.assert_called_once()
+            self.assertEqual(self.chat.sent,sent)
+            if scenario!="continue":
+                self.stop.touch()
+        self.wait.side_effect=owner
+        with patch('saved_result.observe',side_effect=observed), \
+             patch.dict(FULL,{"rotated":FULL[src]}), \
+             patch.object(self.chat,'expect_download',side_effect=event), \
+             patch.object(g,'_full_size_action',return_value=action):
+            if scenario in ("verified","continue"):
+                worker.download_gemini_image(self.chat,self.dest,src)
+                self.assertTrue(self.chat._download_recovered)
+                self.assertTrue(self.dest.exists())
+                if scenario=="continue":
+                    self.wait.assert_called_once()
+                else:
+                    self.wait.assert_not_called()
+            else:
+                with self.assertRaises(WorkerStopRequested):
+                    worker.download_gemini_image(self.chat,self.dest,src)
+                self.assertFalse(self.dest.exists())
+                self.wait.assert_called_once()
+        action.click.assert_called_once()
+        self.assertEqual(self.chat.sent,sent)
+        self.assertFalse(self.chat.download_listeners)
+        doc.dispose.assert_called_once()
+
+
+    def test_completed_download_fixed_canvas_exclusive_worker_publication(self):
+        self._completed_download_fixed_canvas(False)
+
+    def test_completed_download_fixed_canvas_competing_canonical_preserved(self):
+        self._completed_download_fixed_canvas(True)
+
+    def _completed_download_fixed_canvas(self, competing):
+        import fixed_canvas as fc
+        from contextlib import contextmanager
+        self.out.mkdir(exist_ok=True)
+        plan=fc.FixedCanvas(self.out,(120,150))
+        doc, observe=self._download_proof_fixture("one")
+        def observed(provider,page,url,email,manual,diagnostic=None):
+            evidence,history,media=observe(provider,page,url,email,manual)
+            source_media="one" if media=="rotated" else media
+            evidence["result"]=hashlib.sha256(Image.new("RGBA",FULL[source_media],(25,66,173,255)).tobytes()).hexdigest()
+            return evidence,history,media
+        clicks=[]
+        def action(page,turn,target):
+            return MagicMock(click=lambda **kw: clicks.append(page.source))
+        owner_bytes=[]
+        @contextmanager
+        def event(**kwargs):
+            e=MagicMock()
+            e.value.page=self.chat
+            e.value.url="blob:https://gemini.google.com/offline"
+            def save(path):
+                media="one" if self.chat.source==FIRST else "two"
+                Path(path).write_bytes(png(FULL[media]))
+                self.chat.emit_download(e.value)
+                if media=="one":
+                    self.chat.rows[-1]["images"]=["rotated"]
+                    if competing:
+                        Image.new("RGB",plan.size,"red").save(self.dest,"PNG",dpi=(300,300))
+                        owner_bytes.append(self.dest.read_bytes())
+            e.value.save_as.side_effect=save
+            yield e
+        with fc.scope(plan), patch('saved_result.observe',side_effect=observed), \
+             patch.dict(FULL,{"rotated":FULL["one"]}), \
+             patch.object(self.chat,'expect_download',side_effect=event), \
+             patch.object(g,'_full_size_action',side_effect=action), \
+             patch.object(plan,'publish',wraps=plan.publish) as publish:
+            result=worker.main()
+            if competing:
+                self.assertEqual(result,1)
+                self.assertEqual(self.dest.read_bytes(),owner_bytes[0])
+                self.assertEqual(clicks,[FIRST])
+                self.assertEqual(self.chat.sent,[(FIRST,P1),(FIRST,P2),(FIRST,P3)])
+                self.assertEqual(plan.raw_path(self.dest).read_bytes(),png(FULL["one"]))
+                with self.csv.open(encoding="utf-8-sig") as stream:
+                    self.assertEqual(list(csv.DictReader(stream)),[])
+                self.assertEqual([c.kwargs.get('replace',True) for c in publish.call_args_list],[False])
+            else:
+                self.assertEqual(result,0)
+                self.assertEqual(clicks,[FIRST,SECOND])
+                self.assertEqual(self.chat.sent,[(name,prompt) for name in (FIRST,SECOND) for prompt in (P1,P2,P3)])
+                self.assertEqual([c.kwargs.get('replace',True) for c in publish.call_args_list],[False,True])
+                for i in (1,2):
+                    plan.require_final(self.out/f'{i:05d}_{i:05d}VN.png',decode=True)
+        self.wait.assert_not_called()
+        plan.require_final(self.dest,decode=True)
+        self.assertFalse(self.chat.download_listeners)
 
     def test_download_result_changes_after_event_never_reclicks_or_publishes(self):
         from contextlib import contextmanager
