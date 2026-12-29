@@ -165,6 +165,7 @@ function acceptSnapshot(target, snapshot) {
   if (!snapshot || (snapshot.sequence || 0) < target.sequence) return;
   const previousLog = target.controller.log_history || "";
   target.controller = {...snapshot};
+  if (!snapshot.previous_missing_offer || !snapshot.manual_action_required) target.missingReview = null;
   target.sequence = snapshot.sequence || 0;
   const nextLog = target.controller.log_history || "";
   if (nextLog !== previousLog) {
@@ -431,7 +432,12 @@ function renderController() {
   const missing = manual && !!controller.previous_missing_offer;
   setText($("#manual-banner span[data-i18n]"), t(missing ? "previous_missing_wait" : "manual_banner"));
   setText($("#continue span[data-i18n]"), t(missing ? "previous_missing_short" : "continue_short"));
-  setProperty($("#continue"), "disabled", !manual || !!state.continuePending);
+  const review = missing && state.missingReview;
+  $("#missing-review").classList.toggle("hidden", !review);
+  setText($("#missing-review-message"), review ? review.message : "");
+  setProperty($("#missing-confirm"), "disabled", !review || !!state.continuePending);
+  setProperty($("#missing-cancel"), "disabled", !review || !!state.continuePending);
+  setProperty($("#continue"), "disabled", !manual || !!state.continuePending || !!review);
   setProperty($("#stop"), "disabled", !running && !autoNext);
   $("#run-strip").classList.toggle("hidden", !running);
   setText($("#strip-book"), $("#active-book").textContent);
@@ -496,6 +502,7 @@ window.batchTranslatorReceive = (message) => {
   if (message.type === "continue_sent" || message.type === "process_completed") {
     target.controller.manual_action_required = false;
     target.controller.previous_missing_offer = false;
+    target.missingReview = null;
   }
   if (message.type === "batch_result") target.controller.current_batch_result = payload.result;
   if (message.type === "status_changed") {
@@ -635,9 +642,30 @@ function bind() {
       try {
         const data = await sessionApi(target, method);
         if (data.state) acceptSnapshot(target, data.state);
+        if (id === "continue" && data.previous_missing_review && target.controller.previous_missing_offer) {
+          target.missingReview = data.previous_missing_review;
+        }
       } catch (error) { showError(error, target); }
       finally {
         if (id === "continue") target.continuePending = false;
+        if (target === state) renderController();
+      }
+    });
+  });
+  [["missing-cancel", false], ["missing-confirm", true]].forEach(([id, decision]) => {
+    $("#" + id).addEventListener("click", async (event) => {
+      const target = state;
+      const review = target.missingReview;
+      if (!event.isTrusted || !review || target.continuePending || !target.controller.previous_missing_offer) return;
+      target.continuePending = true;
+      target.missingReview = null;
+      renderController();
+      try {
+        const data = await sessionApi(target, "decide_previous_missing", review.ticket, decision);
+        if (data.state) acceptSnapshot(target, data.state);
+      } catch (error) { showError(error, target); }
+      finally {
+        target.continuePending = false;
         if (target === state) renderController();
       }
     });

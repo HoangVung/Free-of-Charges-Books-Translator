@@ -42,6 +42,37 @@ class WorkflowTests(unittest.TestCase):
             source.mkdir()
             api.settings.update(image_folder=str(source), download_folder=str(self.root / (key + "-output")))
 
+    def test_missing_review_no_native_modal_and_other_books_remain_available(self):
+        import previous_missing as pm
+        window=Mock()
+        window.create_confirmation_dialog.side_effect=AssertionError("no blocking native modal")
+        self.manager._attach_window(window)
+        for key in ("book-3","book-4"):
+            self.assertTrue(self.bridge.start_batch("main",key)["ok"])
+            controller=self.manager.sessions[key].controller
+            offer=dict(token=("a" if key=="book-3" else "b")*64,old="66_066.jpg",next="67_067.jpg",job="20261229T155453-3324",book=key)
+            controller.handle_worker_output(pm.OFFER_PREFIX+json.dumps(offer))
+        first=self.bridge.continue_manual_intervention("book-3")
+        second=self.bridge.continue_manual_intervention("book-4")
+        self.assertTrue(first["ok"],first)
+        self.assertTrue(second["ok"],second)
+        first_ticket=first["data"]["previous_missing_review"]["ticket"]
+        second_ticket=second["data"]["previous_missing_review"]["ticket"]
+        self.assertNotEqual(first_ticket,second_ticket)
+        self.assertFalse(self.bridge.decide_previous_missing(first_ticket,True,"book-4")["ok"])
+        # Other workflows can acquire the real shared manager lock during review.
+        for key in ("book-1","book-2"):
+            result=[]
+            thread=threading.Thread(target=lambda:result.append(self.bridge.get_initial_state(key)))
+            thread.start();thread.join(2)
+            self.assertFalse(thread.is_alive())
+            self.assertTrue(result[0]["ok"])
+        self.assertTrue(self.bridge.decide_previous_missing(first_ticket,False,"book-3")["ok"])
+        self.assertEqual(self.factories["book-3"].processes[0].stdin.writes,[])
+        self.assertTrue(self.bridge.decide_previous_missing(second_ticket,True,"book-4")["ok"])
+        self.assertEqual(self.factories["book-4"].processes[0].stdin.writes,[pm.CONFIRM_PREFIX+"b"*64+"\n"])
+        window.create_confirmation_dialog.assert_not_called()
+
     def test_slow_stop_does_not_hold_other_books(self):
         import threading
         self.assertTrue(self.bridge.start_batch("main", "book-1")["ok"])

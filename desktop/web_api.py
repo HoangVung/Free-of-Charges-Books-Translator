@@ -13,6 +13,7 @@ import sys
 import threading
 from collections import deque
 from copy import deepcopy
+from secrets import token_hex
 import time
 import uuid
 from dataclasses import asdict
@@ -143,6 +144,7 @@ class WebApi:
         self._reflow_lock = threading.Lock()
         self._event_lock = threading.Lock()
         self._dispatch_lock = self.controller._lock
+        self._previous_missing_review = None
         self._stop_dispatcher = threading.Event()
         self._dispatcher: threading.Thread | None = None
         self._closed = False
@@ -232,6 +234,8 @@ class WebApi:
 
     def _adapt_controller_event(self, event: ControllerEvent) -> None:
         kind, data = event.type, event.data
+        if kind in {"process_started", "process_completed", "stopped", "continue_sent"}:
+            self._previous_missing_review = None
         if kind in {"progress_changed", "process_completed"}:
             self._request_folder_progress(refresh=True)
         if kind == "process_completed":
@@ -683,18 +687,43 @@ class WebApi:
         try:
             offer=self.controller.state.previous_missing_offer
             if offer is not None:
-                if self.window is None:
-                    raise RuntimeError("Cần xác nhận trực tiếp trong cửa sổ app.")
-                # The ordinary Continue button opens a separate native yes/no decision.
-                if self.window.create_confirmation_dialog("Ghi thiếu ảnh và chạy trang khác", confirmation_message(offer)) is not True:
-                    return success({"continued": False, "state": self._snapshot()})
-                continued = self.controller.confirm_previous_missing(offer["token"])
+                # Never open a blocking native modal from the shared web RPC.
+                # First click is read-only; a second, explicit local action is
+                # bound to this exact process, workflow, and single-use review.
+                with self.controller._lock:
+                    if self.controller.state.previous_missing_offer != offer or not self.controller.is_running():
+                        raise RuntimeError("Yêu cầu ghi thiếu không còn hiệu lực.")
+                    ticket = token_hex(32)
+                    self._previous_missing_review = (ticket, self.controller.process, offer["token"], self.run_id)
+                    review = {"ticket": ticket, "message": confirmation_message(offer)}
+                return success({"continued": False, "previous_missing_review": review, "state": self._snapshot()})
             else:
                 continued = self.controller.send_continue()
             self._dispatch_once()
             if not continued:
                 raise RuntimeError("no running process accepted continue")
             return success({"continued": True, "state": self._snapshot()})
+        except Exception as exc:
+            return failure(exc)
+
+    def decide_previous_missing(self, ticket: str, decision: bool) -> dict[str, Any]:
+        """A separate explicit confirmation, not a generic Continue or native modal."""
+        try:
+            with self.controller._lock:
+                review = self._previous_missing_review
+                offer = self.controller.state.previous_missing_offer
+                if (not isinstance(ticket, str) or type(decision) is not bool or not review
+                        or ticket != review[0] or self.controller.process is not review[1]
+                        or not offer or offer["token"] != review[2] or self.run_id != review[3]
+                        or not self.controller.is_running()):
+                    raise RuntimeError("Xác nhận ghi thiếu không còn hiệu lực; kiểm tra lại đúng sách và lô.")
+                # Consume the review even on cancellation or a failed send.
+                self._previous_missing_review = None
+                continued = self.controller.confirm_previous_missing(offer["token"]) if decision is True else False
+                if decision is True and not continued:
+                    raise RuntimeError("Không gửi được xác nhận ghi thiếu; không tự thử lại.")
+            self._dispatch_once()
+            return success({"continued": continued, "state": self._snapshot()})
         except Exception as exc:
             return failure(exc)
 

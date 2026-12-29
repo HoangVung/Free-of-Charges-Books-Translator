@@ -168,6 +168,13 @@
           </div>
           <div class="dock-alerts">
             <div id="manual-banner" class="manual state-banner hidden" role="alert"><span class="state-icon" aria-hidden="true">!</span><span data-i18n="manual_banner">Waiting for manual action.</span></div>
+            <section id="missing-review" class="manual state-banner hidden" role="group" aria-labelledby="missing-review-message">
+              <p id="missing-review-message"></p>
+              <div class="inline-actions">
+                <button id="missing-cancel" type="button" data-i18n="previous_missing_cancel">Cancel</button>
+                <button id="missing-confirm" type="button" data-i18n="previous_missing_confirm">Confirm missing and start next page</button>
+              </div>
+            </section>
             <div id="auto-panel" class="auto-panel state-banner hidden"><span class="state-icon" aria-hidden="true">◷</span><span id="countdown"></span><div class="inline-actions"><button id="run-now" type="button" data-i18n="run_now">Run now</button><button id="cancel-auto" type="button" data-i18n="cancel_auto">Cancel</button></div></div>
           </div>
         </section>
