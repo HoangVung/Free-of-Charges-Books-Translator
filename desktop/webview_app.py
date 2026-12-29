@@ -69,6 +69,9 @@ class WebBridge:
     def continue_manual_intervention(self, session_id=None):
         return self._call("continue_manual_intervention", session_id=session_id)
 
+    def decide_previous_missing(self, ticket, decision, session_id=None):
+        return self._call("decide_previous_missing", (ticket, decision), session_id)
+
     def cancel_auto_next(self, session_id=None):
         return self._call("cancel_auto_next", session_id=session_id)
 

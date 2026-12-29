@@ -209,30 +209,128 @@ class LocalController(unittest.TestCase):
         self.assertFalse(c.confirm_previous_missing(r["token"]))
 
 
-class WebNativeDialog(unittest.TestCase):
-    def test_affirmative_native_dialog_only_sends_exact_token(self):
+class WebLocalReview(unittest.TestCase):
+    def setUp(self):
         from desktop.web_api import WebApi
         from test_web_api import FakeScheduler as Scheduler, Factory, FakeThread as Thread
-        with tempfile.TemporaryDirectory() as tmp:
-            scheduler=Scheduler();factory=Factory()
-            controller=DesktopController(scheduler,popen_factory=factory,thread_factory=Thread)
-            api=WebApi(controller=controller,scheduler=scheduler,app_dir=Path.cwd(),data_dir=Path(tmp),settings_path=Path(tmp)/"app_settings.json")
-            try:
-                controller.start("main",ProcessLaunch(["fake"],".",{},0))
-                req=dict(token="b"*64,old="66_066.jpg",next="67_067.jpg",job="20261229T155453-3324",book="book-3")
-                controller.handle_worker_output(pm.OFFER_PREFIX+json.dumps(req))
-                api.window=Mock()
-                api.window.create_confirmation_dialog.return_value=False
-                denied=api.continue_manual_intervention()
-                self.assertTrue(denied["ok"]);self.assertFalse(denied["data"]["continued"])
-                self.assertEqual(factory.processes[0].stdin.writes,[])
-                api.window.create_confirmation_dialog.return_value=True
-                accepted=api.continue_manual_intervention()
-                self.assertTrue(accepted["ok"],accepted)
-                self.assertEqual(factory.processes[0].stdin.writes,[pm.CONFIRM_PREFIX+req["token"]+"\n"])
-                text=api.window.create_confirmation_dialog.call_args.args[1]
-                self.assertIn(req["old"],text);self.assertIn(req["next"],text)
-            finally:
-                controller._cleanup_stop_file(controller._stop_file)
-                controller.process.return_code=0
-                api._shutdown()
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        scheduler=Scheduler();self.factory=Factory()
+        self.controller=DesktopController(scheduler,popen_factory=self.factory,thread_factory=Thread)
+        self.api=WebApi(controller=self.controller,scheduler=scheduler,app_dir=Path.cwd(),data_dir=Path(self.tmp.name),settings_path=Path(self.tmp.name)/"app_settings.json")
+        self.controller.start("main",ProcessLaunch(["fake"],".",{},0))
+        self.req=dict(token="b"*64,old="66_066.jpg",next="67_067.jpg",job="20261229T155453-3324",book="book-3")
+        self.controller.handle_worker_output(pm.OFFER_PREFIX+json.dumps(self.req))
+        self.api.window=Mock()
+        self.api.window.create_confirmation_dialog.side_effect=AssertionError("native modal forbidden")
+        self.addCleanup(self.cleanup)
+    def cleanup(self):
+        self.controller._cleanup_stop_file(self.controller._stop_file)
+        self.controller.process.return_code=0
+        self.api._shutdown()
+    def preview(self):
+        result=self.api.continue_manual_intervention()
+        self.assertTrue(result["ok"],result)
+        self.assertFalse(result["data"]["continued"])
+        self.assertEqual(self.factory.processes[0].stdin.writes,[])
+        self.api.window.create_confirmation_dialog.assert_not_called()
+        return result["data"]["previous_missing_review"]
+    def test_cancel_no_write_and_new_preview_invalidates_ticket(self):
+        review=self.preview()
+        self.assertIn(self.req["old"],review["message"])
+        self.assertIn(self.req["next"],review["message"])
+        self.assertIn(self.req["job"],review["message"])
+        self.assertIn(self.req["book"],review["message"])
+        self.assertNotEqual(review["ticket"],self.req["token"])
+        cancelled=self.api.decide_previous_missing(review["ticket"],False)
+        self.assertTrue(cancelled["ok"],cancelled)
+        self.assertFalse(cancelled["data"]["continued"])
+        self.assertEqual(self.factory.processes[0].stdin.writes,[])
+        self.assertFalse(self.api.decide_previous_missing(review["ticket"],True)["ok"])
+        newer=self.preview()
+        self.assertFalse(self.api.decide_previous_missing(review["ticket"],True)["ok"])
+        accepted=self.api.decide_previous_missing(newer["ticket"],True)
+        self.assertTrue(accepted["ok"],accepted)
+        self.assertEqual(self.factory.processes[0].stdin.writes,[pm.CONFIRM_PREFIX+self.req["token"]+"\n"])
+        self.assertFalse(self.api.decide_previous_missing(newer["ticket"],True)["ok"])
+    def test_wrong_ticket_nonboolean_and_stale_run_never_write(self):
+        self.assertFalse(self.api.decide_previous_missing(self.req["token"],True)["ok"])
+        review=self.preview()
+        self.assertFalse(self.api.decide_previous_missing(review["ticket"],"true")["ok"])
+        self.api.run_id="new-run"
+        self.assertFalse(self.api.decide_previous_missing(review["ticket"],True)["ok"])
+        self.assertEqual(self.factory.processes[0].stdin.writes,[])
+    def test_changed_offer_and_configuration_never_write(self):
+        review=self.preview()
+        self.controller.state.previous_missing_offer={**self.req,"token":"c"*64}
+        self.assertFalse(self.api.decide_previous_missing(review["ticket"],True)["ok"])
+        review=self.preview()
+        self.controller.mark_run_configuration_changed()
+        self.assertFalse(self.api.decide_previous_missing(review["ticket"],True)["ok"])
+        self.assertEqual(self.factory.processes[0].stdin.writes,[])
+
+class RealPipeDecision(unittest.TestCase):
+    setUp = PreviousMissing.setUp
+    write = PreviousMissing.write
+    def test_explicit_review_real_subprocess_pipe_preserves_checkpoint(self):
+        import sys,time
+        from desktop.web_api import WebApi
+        from test_web_api import FakeScheduler as Scheduler
+        request_path=self.output/"fixture.json"
+        request_path.write_text(json.dumps(dict(path=str(self.path), images=[str(p) for p in self.images],
+            selected=[str(p) for p in self.selected],context=self.context)))
+        raw=self.path.read_bytes()
+        # A real child invokes the unchanged production wait_for_continue and
+        # archive/ledger commit, but never creates a browser or sends prompts.
+        script="""
+import sys,json
+from pathlib import Path
+import previous_missing as pm
+from worker_control import wait_for_continue
+d=json.loads(Path(sys.argv[1]).read_text())
+p=Path(d['path']);images=list(map(Path,d['images']));selected=list(map(Path,d['selected']))
+exists=lambda _:False
+proposal=pm.proposal(p,images,selected,'main',exists,d['context'])
+assert proposal
+req=pm.request(proposal)
+print(pm.OFFER_PREFIX+json.dumps(req),flush=True)
+answer=wait_for_continue('Wait for exact explicit confirmation: ')
+assert pm.commit(p,images,selected,'main',exists,d['context'],proposal,req,answer)==proposal['checkpoint_sha256']
+print('LEDGER_COMMITTED',flush=True)
+"""
+        scheduler=Scheduler()
+        controller=DesktopController(scheduler)
+        api=WebApi(controller=controller,scheduler=scheduler,app_dir=Path.cwd(),data_dir=self.output/"ui")
+        launch=ProcessLaunch([sys.executable,"-u","-c",script,str(request_path)],str(Path.cwd()),dict(os.environ),0)
+        controller.start("main",launch)
+        proc=controller.process
+        try:
+            deadline=time.monotonic()+5
+            while not controller.state.previous_missing_offer and time.monotonic()<deadline:
+                api._dispatch_once()
+                time.sleep(.01)
+            self.assertTrue(controller.state.previous_missing_offer,controller.log_history)
+            preview=api.continue_manual_intervention()
+            self.assertTrue(preview["ok"],preview)
+            ticket=preview["data"]["previous_missing_review"]["ticket"]
+            self.assertFalse((self.output/pm.LEDGER_DIR).exists())
+            self.assertTrue(api.decide_previous_missing(ticket,False)["ok"])
+            self.assertIsNone(proc.poll())
+            self.assertFalse((self.output/pm.LEDGER_DIR).exists())
+            preview=api.continue_manual_intervention()
+            accepted=api.decide_previous_missing(preview["data"]["previous_missing_review"]["ticket"],True)
+            self.assertTrue(accepted["ok"],accepted)
+            self.assertEqual(proc.wait(timeout=5),0)
+            self.assertEqual(self.path.read_bytes(),raw)
+            record=json.loads(next((self.output/pm.LEDGER_DIR).glob("missing-*.json")).read_text())
+            self.assertEqual(record["old"]["name"],self.old.name)
+            self.assertEqual(record["next"]["name"],self.selected[0].name)
+            self.assertEqual((self.output/pm.LEDGER_DIR/record["archive"]).read_bytes(),raw)
+        finally:
+            if proc.poll() is None:
+                controller.stop()
+            proc.wait(timeout=5)
+            api._dispatch_once()
+            api._shutdown()
+            proc.stdin.close()
+            proc.stdout.close()

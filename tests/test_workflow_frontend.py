@@ -78,6 +78,44 @@ class WorkflowFrontendTests(unittest.TestCase):
         self.page.close()
         self.assertEqual(self.errors, [])
 
+    def test_missing_review_is_nonmodal_and_bound_to_visible_book(self):
+        page=self.page
+        page.evaluate("""() => {
+          window.pywebview.api.continue_manual_intervention = id => {
+            calls.push(['preview',id]);
+            return Promise.resolve({ok:true,data:{previous_missing_review:{
+              ticket:id+'-ticket',message:id+' / old66 / new67 / job123'}}});
+          };
+          window.pywebview.api.decide_previous_missing = (ticket,decision,id) => {
+            calls.push(['decision',ticket,decision,id]);
+            return Promise.resolve({ok:true,data:{continued:decision}});
+          };
+          emitWorkflow('book-3','process_started');
+          emitWorkflow('book-3','manual_action_required',{previous_missing:true});
+        }""")
+        page.locator("#tab-book-3").click()
+        page.locator("#continue").click()
+        page.wait_for_selector("#missing-review")
+        self.assertIn("old66 / new67 / job123",page.locator("#missing-review-message").text_content())
+        self.assertTrue(page.locator("#continue").is_disabled())
+        self.assertFalse(page.evaluate("calls.some(c=>c[0]==='decision')"))
+        page.locator("#tab-book-1").click()
+        self.assertFalse(page.locator("#missing-review").is_visible())
+        page.locator("#tab-book-3").click()
+        self.assertTrue(page.locator("#missing-review").is_visible())
+        # A script-generated synthetic click cannot send an affirmative action.
+        page.evaluate("document.querySelector('#missing-confirm').click()")
+        self.assertFalse(page.evaluate("calls.some(c=>c[0]==='decision')"))
+        page.locator("#missing-cancel").click()
+        page.wait_for_selector("#missing-review",state="hidden")
+        self.assertIn(["decision","book-3-ticket",False,"book-3"],page.evaluate("calls"))
+        page.locator("#continue").click()
+        page.wait_for_selector("#missing-review")
+        page.locator("#missing-confirm").click()
+        page.wait_for_selector("#missing-review",state="hidden")
+        self.assertEqual(page.evaluate("calls.filter(c=>c[0]==='decision')"),
+                         [["decision","book-3-ticket",False,"book-3"],["decision","book-3-ticket",True,"book-3"]])
+
     def test_login_saves_service_before_launch_across_tab_switch(self):
         page = self.page
         page.locator("#service").select_option("gemini")

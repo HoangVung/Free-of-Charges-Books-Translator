@@ -328,7 +328,7 @@ class WebApiTests(unittest.TestCase):
         }
         self.assertEqual(public, {
             "add_account", "cancel_auto_next", "choose_folder", "full_reflow_saved", "clear_log", "close_window",
-            "continue_manual_intervention", "copy_log", "export_log", "get_initial_state",
+            "continue_manual_intervention", "decide_previous_missing", "copy_log", "export_log", "get_initial_state",
             "get_platform_capabilities", "list_accounts", "login_account", "minimize_window",
             "open_output_folder", "remove_account", "rename_account", "run_auto_next_now",
             "save_settings", "select_account", "set_language", "set_theme", "start_batch",
@@ -340,7 +340,7 @@ class WebApiTests(unittest.TestCase):
         public = {name for name in dir(bridge) if not name.startswith("_")}
         self.assertEqual(public, {
             "add_account", "cancel_auto_next", "choose_folder", "full_reflow_saved", "clear_log", "close_window",
-            "continue_manual_intervention", "copy_log", "export_log", "get_initial_state",
+            "continue_manual_intervention", "decide_previous_missing", "copy_log", "export_log", "get_initial_state",
             "get_platform_capabilities", "list_accounts", "login_account", "minimize_window",
             "open_output_folder", "remove_account", "rename_account", "run_auto_next_now",
             "save_settings", "select_account", "set_language", "set_theme", "start_batch",

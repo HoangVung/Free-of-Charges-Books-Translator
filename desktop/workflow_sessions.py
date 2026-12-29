@@ -16,7 +16,7 @@ WORKFLOW_IDS = ("book-1", "book-2", "book-3", "book-4")
 
 SESSION_METHODS = frozenset({
     "get_initial_state", "save_settings", "choose_folder", "full_reflow_saved", "start_batch", "stop_process",
-    "continue_manual_intervention", "cancel_auto_next", "run_auto_next_now", "list_accounts",
+    "continue_manual_intervention", "decide_previous_missing", "cancel_auto_next", "run_auto_next_now", "list_accounts",
     "select_account", "add_account", "rename_account", "remove_account", "login_account",
     "open_output_folder", "copy_log", "export_log", "clear_log", "confirm_existing_output",
 })
