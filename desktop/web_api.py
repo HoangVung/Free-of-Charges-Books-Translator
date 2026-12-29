@@ -90,6 +90,42 @@ def _display_log(text: str) -> str:
                 out.append("Gemini • Chưa đọc được tài khoản. Mở ảnh đại diện trong chat.\n")
             elif code == "account_mismatch":
                 out.append("Gemini • Tài khoản không khớp. Đã dừng tải ảnh.\n")
+            elif code == "result_or_action_unverified":
+                out.append("Gemini • Chưa xác nhận ảnh hoặc nút tải trước khi bấm.\n")
+            elif code == "downloaded_result_unverified":
+                out.append("Gemini • Chrome đã tải tệp, nhưng chưa xác nhận đúng ảnh.\n")
+            elif code == "download_event_unconfirmed":
+                out.append("Gemini • Chưa nhận được biên nhận tải từ Chrome.\n")
+            if code in {"result_or_action_unverified", "downloaded_result_unverified"} and msg.endswith(" original_proof_missing"):
+                out.append("Gemini • Thiếu bằng chứng gốc; không tự nhận ảnh khác.\n")
+            continue
+        if msg.startswith("Gemini | live download pre-click: "):
+            stage = msg.partition(": ")[2].partition(";")[0]
+            label = {"chat_source_identity": "chat/nguồn", "unique_result": "ảnh duy nhất",
+                     "original_proof": "bằng chứng gốc", "download_control": "nút tải",
+                     "post_hover_identity": "ảnh sau khi mở nút tải"}.get(stage)
+            if label:
+                out.append("Gemini • Kiểm tra trước tải: " + label + ".\n")
+            continue
+        if msg.startswith("Gemini | review evidence: "):
+            category = msg.partition(": ")[2].split("/")
+            # Only fixed, known categories may reach the ordinary UI.
+            labels = {"source_binding": "liên kết tệp nguồn", "prior_history": "lịch sử 2 bước",
+                      "document_shape": "cấu trúc chat", "source_pixels_unavailable": "chưa đọc được ảnh nguồn",
+                      "source_canvas_unreadable": "không đọc được pixel nguồn", "anchor_changed": "bằng chứng gốc thay đổi",
+                      "missing_original_anchor": "thiếu bằng chứng trước khi gửi", "source_binding_changed": "liên kết nguồn thay đổi",
+                      "source_pixels_differ": "pixel nguồn khác", "turn_count": "số lượt chưa khớp",
+                      "history_or_original_nodes": "lịch sử/nút gốc chưa khớp", "history_or_source_binding": "lịch sử hoặc nguồn",
+                      "source_or_history_changed": "nguồn/lịch sử thay đổi", "document_unavailable": "chưa đọc được chat",
+                      "document_changed": "chat đã thay đổi"}
+            if len(category) == 2:
+                reason = labels.get(category[0]) or labels.get(category[1])
+                if reason:
+                    out.append("Gemini • Lý do chưa xác minh nguồn: " + reason + ".\n")
+            continue
+        if msg.startswith("Gemini | live download receipt: "):
+            # Receipt categories remain in the full copy/export; ordinary UI
+            # now has the explicit phase lines above, not a technical dump.
             continue
         if msg.startswith(("Gemini | prior receipt diagnostic:", "Gemini | saved image diagnostic:",
                            "Gemini | source pixel diagnostic:", "Gemini | source upload proof:",
