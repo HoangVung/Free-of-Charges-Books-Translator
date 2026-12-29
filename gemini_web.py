@@ -779,6 +779,7 @@ def _automatic_text_only_review(page, turn, text, prior_history, old, *, timeout
     initial_queries = None
     candidate_uri = None
     eligible = False
+    review_status = "document_unavailable"
 
     def checked_guard():
         try:
@@ -819,11 +820,17 @@ def _automatic_text_only_review(page, turn, text, prior_history, old, *, timeout
                 initial_queries = _timeout_sent_identity(page, prior_history, timeout_anchor)
                 original_pixels = timeout_anchor.get("pixels")
                 eligible = bool(initial_queries and original_pixels and document.evaluate("d=>d===document"))
+                review_status = timeout_anchor.get("sent_status", "missing_original_anchor")
+                if not eligible and review_status == "verified":
+                    review_status = "document_changed"
             else:
+                review_status = "history_or_source_binding"
                 before = current_history()
                 if before and document.evaluate("d=>d===document"):
                     initial_queries = tuple(before[1])
+                    review_status = "source_pixels_unavailable"
                     original_pixels = _text_only_source_pixels(page)
+                    review_status = "source_or_history_changed" if original_pixels else review_status
                     eligible = bool(original_pixels and current_history() == before
                                     and document.evaluate("d=>d===document"))
         except (Error, OSError, ValueError, AttributeError, TypeError, KeyError):
@@ -839,7 +846,9 @@ def _automatic_text_only_review(page, turn, text, prior_history, old, *, timeout
                   "Tiếp tục chỉ kiểm tra ảnh đã xuất hiện; không gửi thêm lệnh. Bấm Dừng để kết thúc.",
                   flush=True)
             if not eligible:
+                category = timeout_anchor.get("capture_status", "not_captured") if timeout_review else "text_only"
                 print("Gemini | Kiểm tra ảnh: chưa đủ bằng chứng nguồn ban đầu.", flush=True)
+                print("Gemini | review evidence: " + category + "/" + review_status, flush=True)
             try:
                 wait_for_continue("Chờ kiểm tra ảnh Gemini... ")
             except EOFError as exc:
@@ -906,16 +915,23 @@ def _automatic_text_only_review(page, turn, text, prior_history, old, *, timeout
 
 def _timeout_capture_anchor(page, prior_history, anchor):
     """Pin the original two completed turns and local/source pixels before the one P3 dispatch."""
+    import saved_result
+    anchor["capture_status"] = "source_binding"
+    anchor["pixels"] = None
     try:
         source = getattr(page, "_book_source", None)
         path = getattr(page, "_book_source_path", None)
         fingerprint = getattr(page, "_live_upload_fingerprint", None)
         if (not source or not path or not fingerprint or Path(path).name != source
                 or _local_source_fingerprint(path) != fingerprint
-                or not prior_history or prior_history[0] != source
-                or len(prior_history[1]) != 2 or len(prior_history[2]) != 2
-                or page.url != page._book_chat or _history(page) != prior_history):
+                or page.url != page._book_chat):
             return
+        anchor["capture_status"] = "prior_history"
+        if (not prior_history or prior_history[0] != source
+                or len(prior_history[1]) != 2 or len(prior_history[2]) != 2
+                or _history(page) != prior_history):
+            return
+        anchor["capture_status"] = "document_shape"
         h = page.evaluate_handle("""() => {
             const nodes=Array.from(document.querySelectorAll('user-query,model-response,section[data-test-id="user-query"],section[data-test-id="model-response"]'));
             const imgs=nodes.flatMap(n=>Array.from(n.querySelectorAll('img')));
@@ -924,25 +940,78 @@ def _timeout_capture_anchor(page, prior_history, anchor):
                     img:imgs[0],uri:imgs[0].currentSrc||imgs[0].src,query:null,queryRaw:null};
         }""")
         anchor["handle"] = h
-        pixels = _text_only_source_pixels(page)
-        anchor.update(source=source,path=path,fingerprint=fingerprint,chat=page.url,pixels=pixels)
-        if not pixels or not h.evaluate("s=>!!s && s.doc===document && s.url===location.href"):
-            anchor["pixels"] = None
+        def unchanged():
+            return (page.url == page._book_chat
+                    and getattr(page, "_book_source", None) == source
+                    and getattr(page, "_book_source_path", None) == path
+                    and getattr(page, "_live_upload_fingerprint", None) == fingerprint
+                    and _local_source_fingerprint(path) == fingerprint
+                    and h.evaluate("""s=>{
+                      if(!s || s.doc!==document || s.url!==location.href || !s.uri)return false;
+                      const nodes=Array.from(document.querySelectorAll('user-query,model-response,section[data-test-id="user-query"],section[data-test-id="model-response"]'));
+                      const imgs=nodes.flatMap(n=>Array.from(n.querySelectorAll('img')));
+                      return nodes.length===4 && nodes.every((n,i)=>n===s.nodes[i]&&n.isConnected&&n.textContent===s.raw[i])
+                          && imgs.length===1 && imgs[0]===s.img && (s.img.currentSrc||s.img.src)===s.uri;
+                    }""") and _history(page) == prior_history)
+        if not unchanged():
+            return
+        anchor["capture_status"] = "source_pixels_unavailable"
+        try:
+            pixels = _text_only_source_pixels(page)
+        except saved_result.CanvasUnreadable:
+            anchor["capture_status"] = "source_canvas_unreadable"
+            return
+        except ValueError:
+            pixels = None
+        if not pixels:
+            # One bounded re-observation before dispatch, and only of the
+            # already pinned original document, turn nodes, source URI and file.
+            # Never rebaseline after dispatch or when canvas access is denied.
+            if not unchanged():
+                anchor["capture_status"] = "anchor_changed"
+                return
+            sleep(.25)
+            check_stop_requested()
+            guard(page, "Tạo ảnh")
+            if not unchanged():
+                anchor["capture_status"] = "anchor_changed"
+                return
+            try:
+                pixels = _text_only_source_pixels(page)
+            except saved_result.CanvasUnreadable:
+                anchor["capture_status"] = "source_canvas_unreadable"
+                return
+            except ValueError:
+                return
+        if not pixels or not unchanged():
+            if pixels:
+                anchor["capture_status"] = "anchor_changed"
+            return
+        anchor.update(source=source,path=path,fingerprint=fingerprint,chat=page.url,pixels=pixels,
+                      capture_status="verified")
     except (Error, OSError, ValueError, AttributeError, TypeError, KeyError):
         anchor["pixels"] = None
 
 
 def _timeout_sent_identity(page, prior_history, anchor):
     """Exact three sent queries, original four DOM nodes, optional late final response."""
+    anchor["sent_status"] = "missing_original_anchor"
     try:
         h = anchor.get("handle")
-        if (not h or not anchor.get("pixels") or not prior_history
-                or page.url != anchor.get("chat") or page._book_chat != page.url
+        if (not h or not anchor.get("pixels") or not prior_history):
+            return None
+        anchor["sent_status"] = "source_binding_changed"
+        if (page.url != anchor.get("chat") or page._book_chat != page.url
                 or page._book_source != anchor.get("source")
                 or getattr(page,"_book_source_path",None) != anchor.get("path")
                 or getattr(page,"_live_upload_fingerprint",None) != anchor.get("fingerprint")
-                or _local_source_fingerprint(anchor["path"]) != anchor["fingerprint"]
-                or _text_only_source_pixels(page) != anchor["pixels"]):
+                or _local_source_fingerprint(anchor["path"]) != anchor["fingerprint"]):
+            return None
+        anchor["sent_status"] = "source_pixels_unavailable"
+        pixels = _text_only_source_pixels(page)
+        if pixels != anchor["pixels"]:
+            if pixels:
+                anchor["sent_status"] = "source_pixels_differ"
             return None
         # The fifth node must be the original exact P3 query; never adopt a
         # replacement, extra turn, unrelated image, or new document on Continue.
@@ -960,8 +1029,10 @@ def _timeout_sent_identity(page, prior_history, anchor):
             }""", pin)
         users=page.locator(QUERY)
         turns=page.locator(TURN)
+        anchor["sent_status"] = "turn_count"
         if users.count()!=3 or turns.count() not in (2,3):
             return None
+        anchor["sent_status"] = "history_or_original_nodes"
         identity=_query_identity(users, page=page)
         answers=turns.all_inner_texts()
         if (not identity or identity[0]!=prior_history[0] or len(identity[1])!=3
@@ -970,7 +1041,10 @@ def _timeout_sent_identity(page, prior_history, anchor):
                 or (len(answers)==3 and (REFUSAL.search(answers[2]) or _TEXT_ONLY_RESTRICTION.search(answers[2])))
                 or not stable(pin=True)):
             return None
-        return tuple(identity[1]) if stable() else None
+        if stable():
+            anchor["sent_status"] = "verified"
+            return tuple(identity[1])
+        return None
     except (Error, OSError, ValueError, AttributeError, TypeError, KeyError):
         return None
 
@@ -3105,6 +3179,7 @@ def download(page, destination, src, normalize, validate):
     download_receipt = None
     download_url = None
     viewport_retry_attempted = False
+    pre_click_stage = "not_observed"
 
     def record_download(event):
         download_events.append(event)
@@ -3136,8 +3211,10 @@ def download(page, destination, src, normalize, validate):
             raise DownloadIdentityChanged("Tải ảnh • ảnh nguồn hoặc lệnh đã thay đổi")
 
     def locate_action():
-        nonlocal proof, capture_attempted
+        nonlocal proof, capture_attempted, pre_click_stage
+        pre_click_stage = "chat_source_identity"
         check_chat()
+        pre_click_stage = "unique_result"
         responses = latest_responses(page)
         matching = [block for block in responses.all() if src in candidates(block)]
         if len(matching) != 1 or set(candidates(responses)) != {src}:
@@ -3147,12 +3224,14 @@ def download(page, destination, src, normalize, validate):
         index = imgs.evaluate_all("(imgs, src) => imgs.findIndex(i => (i.currentSrc || i.src) === src)", src)
         if index < 0:
             raise DownloadIdentityChanged("Tải ảnh • ảnh đã thay đổi")
+        pre_click_stage = "original_proof"
         if interactive and not capture_attempted:
             capture_attempted = True
             # Existing live attestation already pins nodes and cannot be renewed.
             if not live:
                 proof = _capture_download_proof(page, src, proof_diagnostic)
         target = imgs.nth(index)
+        pre_click_stage = "download_control"
         try:
             deadline = time.monotonic() + 30
             while True:
@@ -3205,6 +3284,7 @@ def download(page, destination, src, normalize, validate):
                             page._live_result_receipt()
                         raise
         # Do not click a stale turn after menu/hover or re-submit anything.
+        pre_click_stage = "post_hover_identity"
         check_chat()
         try:
             same_target = target.evaluate("(img) => img.currentSrc || img.src",
@@ -3244,7 +3324,7 @@ def download(page, destination, src, normalize, validate):
         nonlocal src, recovered, capture_attempted
         capture_attempted = True
         while True:
-            _hold_download(page, reason)
+            _hold_download(page, reason + (" original_proof_present" if proof else " original_proof_missing"))
             check_stop_requested()
             guard(page, "Tải ảnh")
             # A missing/tainted original pixel proof cannot be created after
@@ -3265,6 +3345,9 @@ def download(page, destination, src, normalize, validate):
             except (DownloadIdentityChanged, DownloadControlMissing):
                 if not interactive:
                     raise
+                print("Gemini | live download pre-click: " + pre_click_stage + "; capture=" +
+                      proof_diagnostic.get("capture", "not_observed") + "; recheck=" +
+                      proof_diagnostic.get("recheck", "not_observed"), flush=True)
                 wait_recheck("result_or_action_unverified", allow_changed_uri=True)
         with tempfile.TemporaryDirectory(dir=path.parent) as folder:
             raw, png = Path(folder) / "raw", Path(folder) / "verified.png"
