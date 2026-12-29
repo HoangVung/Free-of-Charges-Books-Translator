@@ -428,6 +428,9 @@ function renderController() {
   setAttribute($("#progress"), "aria-valuetext", `${done} / ${total} (${Math.round(percent)}%)`);
   setText($("#progress-text"), `${done} / ${total} (${Math.round(percent)}%)`);
   $("#manual-banner").classList.toggle("hidden", !manual);
+  const missing = manual && !!controller.previous_missing_offer;
+  setText($("#manual-banner span[data-i18n]"), t(missing ? "previous_missing_wait" : "manual_banner"));
+  setText($("#continue span[data-i18n]"), t(missing ? "previous_missing_short" : "continue_short"));
   setProperty($("#continue"), "disabled", !manual || !!state.continuePending);
   setProperty($("#stop"), "disabled", !running && !autoNext);
   $("#run-strip").classList.toggle("hidden", !running);
@@ -486,8 +489,14 @@ window.batchTranslatorReceive = (message) => {
   if (message.type === "quota_limits_changed") target.controller.quota_limits = payload.accounts || [];
   if (message.type === "process_started") target.controller.running = true;
   if (message.type === "process_completed") target.controller.running = false;
-  if (message.type === "manual_action_required") target.controller.manual_action_required = true;
-  if (message.type === "continue_sent" || message.type === "process_completed") target.controller.manual_action_required = false;
+  if (message.type === "manual_action_required") {
+    target.controller.manual_action_required = true;
+    target.controller.previous_missing_offer = !!payload.previous_missing;
+  }
+  if (message.type === "continue_sent" || message.type === "process_completed") {
+    target.controller.manual_action_required = false;
+    target.controller.previous_missing_offer = false;
+  }
   if (message.type === "batch_result") target.controller.current_batch_result = payload.result;
   if (message.type === "status_changed") {
     target.controller.status = payload;

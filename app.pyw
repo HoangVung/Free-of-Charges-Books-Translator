@@ -67,6 +67,7 @@ from tkinter import filedialog, messagebox
 from tkinter import font as tkfont
 
 from batch_delays import DELAY_DEFAULTS, read_delays
+from previous_missing import confirmation_message
 from desktop_controller import (
     DesktopController,
     Scheduler,
@@ -268,6 +269,8 @@ TEXT = {
         "log_read_error": "[LỖI ĐỌC LOG] {error}",
         "process_done": "Đã dừng / hoàn tất",
         "manual_wait": "Đang chờ bạn can thiệp trong trình duyệt...",
+        "previous_missing_wait": "Chờ xác nhận ghi thiếu ảnh cũ trên app, không gửi lại.",
+        "previous_missing_short": "Ghi thiếu ảnh…",
         "progress_count": "Tiến trình: {done}/{total} ảnh",
         "progress_percent": "Tiến trình: {done}/{total} ảnh ({percent:.0f}%)",
         "continue_sent": "Đã gửi lệnh tiếp tục...",
@@ -384,6 +387,8 @@ TEXT = {
         "log_read_error": "[LOG READ ERROR] {error}",
         "process_done": "Stopped / completed",
         "manual_wait": "Waiting for your manual action in the browser...",
+        "previous_missing_wait": "Confirm the old missing page in the app, without resending.",
+        "previous_missing_short": "Mark missing…",
         "progress_count": "Progress: {done}/{total} images",
         "progress_percent": "Progress: {done}/{total} images ({percent:.0f}%)",
         "continue_sent": "Continue command sent...",
@@ -2225,8 +2230,9 @@ class ChatGPTBatchApp:
             else:
                 self.progress_label.set(self.t("progress_zero"))
         elif event_type == "manual_action_required":
-            self.status_var.set(self.t("manual_wait"))
-            self.continue_btn.config(state="normal")
+            missing=data.get("previous_missing",False)
+            self.status_var.set(self.t("previous_missing_wait" if missing else "manual_wait"))
+            self.continue_btn.config(state="normal",text=self.t("previous_missing_short" if missing else "continue_manual"))
         elif event_type == "process_started":
             self.log(f"\n{self.t('log_start', mode=data['mode'].upper())}\n")
             self.status_var.set(self.t("status_running"))
@@ -2235,6 +2241,7 @@ class ChatGPTBatchApp:
             self.force_btn.config(state="disabled")
             self.continue_btn.config(state="disabled")
         elif event_type == "process_completed":
+            self.continue_btn.config(text=self.t("continue_manual"))
             self.start_btn.config(state="normal")
             self.retry_btn.config(state="normal")
             self.force_btn.config(state="normal")
@@ -2252,7 +2259,7 @@ class ChatGPTBatchApp:
         elif event_type == "reader_error":
             self.log(f"\n{self.t('log_read_error', error=data['error'])}\n")
         elif event_type == "continue_sent":
-            self.continue_btn.config(state="disabled")
+            self.continue_btn.config(state="disabled",text=self.t("continue_manual"))
             self.status_var.set(self.t("continue_sent"))
             self.log(f"\n{self.t('log_continue_sent')}\n")
         elif event_type == "continue_error":
@@ -2366,7 +2373,12 @@ class ChatGPTBatchApp:
         self.render_controller_events()
 
     def send_continue(self):
-        self.controller.send_continue()
+        offer=self.controller.state.previous_missing_offer
+        if offer is not None:
+            if messagebox.askyesno("Ghi thiếu ảnh và chạy trang khác",confirmation_message(offer),default=messagebox.NO):
+                self.controller.confirm_previous_missing(offer["token"])
+        else:
+            self.controller.send_continue()
         self.render_controller_events()
 
     def stop(self):

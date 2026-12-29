@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from desktop_controller import ControllerEvent, DesktopController
+from previous_missing import confirmation_message
 from desktop.runtime import (
     apply_form_settings,
     build_process_launch,
@@ -246,7 +247,7 @@ class WebApi:
             else:
                 self._set_status("status_running")
         elif kind == "manual_action_required":
-            self._set_status("manual_wait")
+            self._set_status("previous_missing_wait" if data.get("previous_missing") else "manual_wait")
         elif kind == "continue_sent":
             self._set_status("continue_sent")
             self._append_log("\n=== CONTINUE ===\n")
@@ -498,6 +499,7 @@ class WebApi:
         self._expire_due_quotas()
         folder_progress = self._request_folder_progress()
         state = asdict(self.controller.state)
+        state["previous_missing_offer"] = bool(self.controller.state.previous_missing_offer)
         state["status"] = dict(self.status)
         state["log_history"] = _display_log("".join(self.controller.log_history))
         state["sequence"] = self.sequence
@@ -679,7 +681,16 @@ class WebApi:
 
     def continue_manual_intervention(self) -> dict[str, Any]:
         try:
-            continued = self.controller.send_continue()
+            offer=self.controller.state.previous_missing_offer
+            if offer is not None:
+                if self.window is None:
+                    raise RuntimeError("Cần xác nhận trực tiếp trong cửa sổ app.")
+                # The ordinary Continue button opens a separate native yes/no decision.
+                if self.window.create_confirmation_dialog("Ghi thiếu ảnh và chạy trang khác", confirmation_message(offer)) is not True:
+                    return success({"continued": False, "state": self._snapshot()})
+                continued = self.controller.confirm_previous_missing(offer["token"])
+            else:
+                continued = self.controller.send_continue()
             self._dispatch_once()
             if not continued:
                 raise RuntimeError("no running process accepted continue")
