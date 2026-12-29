@@ -723,6 +723,318 @@ class Recovery(unittest.TestCase):
             worker.download_gemini_image(self.chat, self.dest, src)
         self.assertEqual(self.chat.saved, [])
 
+    def _ready_download(self):
+        self.prepare()
+        for prompt, stage in zip([P1, P2, P3], ['Chép', 'Dịch', 'Tạo ảnh']):
+            src = g.submit(self.chat, prompt, stage, attached=prompt == P1, image=prompt == P3)
+        self.chat._automatic_batch = True
+        self.out.mkdir(exist_ok=True)
+        return src
+
+    def _download_proof_fixture(self, original, rotated_same_content=True):
+        # Mock only the already-rendered pixel observation boundary. The
+        # candidate still pins the real local fingerprint and fake document.
+        doc = MagicMock()
+        doc.evaluate.return_value = True
+        self.chat.evaluate_handle = MagicMock(return_value=doc)
+        def observe(provider, page, url, email, manual):
+            history = tuple((row['query'], row['text'], row.get('alt')) for row in page.rows)
+            media = page.rows[-1]['images'][0]
+            content = original if media == 'rotated' and rotated_same_content else media
+            return {'history': history, 'source': page.rows[0]['src'], 'result': content}, history, media
+        return doc, observe
+
+    def test_download_changed_uri_positive_pixels_rebinds_once_without_send(self):
+        src = self._ready_download()
+        sent = list(self.chat.sent)
+        doc, observe = self._download_proof_fixture(src)
+        stale = MagicMock()
+        calls = []
+        def action(page, turn, target):
+            calls.append(target.get_attribute('src'))
+            if len(calls) == 1:
+                self.chat.rows[-1]['images'] = ['rotated']
+                return stale
+            return self.chat.action(turn, target)
+        def owner(_):
+            self.assertEqual(self.wait.call_count, 1, "positive proof should resume after one Continue")
+            self.assertFalse(self.chat.saved)
+            self.assertEqual(self.chat.sent, sent)
+            stale.click.assert_not_called()
+            doc.dispose.assert_not_called()
+        self.wait.side_effect = owner
+        with patch('saved_result.observe', side_effect=observe), \
+             patch.dict(FULL, {'rotated': FULL[src]}), \
+             patch.object(g, '_full_size_action', side_effect=action):
+            worker.download_gemini_image(self.chat, self.dest, src)
+        self.wait.assert_called_once()
+        stale.click.assert_not_called()
+        self.assertEqual(calls, [src, 'rotated'])
+        self.assertEqual(self.chat.saved, ['rotated'])
+        self.assertEqual(self.chat.sent, sent)
+        doc.dispose.assert_called_once()
+
+    def test_download_changed_result_pixels_stays_held_no_stale_click(self):
+        src = self._ready_download()
+        doc, observe = self._download_proof_fixture(src, rotated_same_content=False)
+        sent = list(self.chat.sent)
+        stale = MagicMock()
+        def action(page, turn, target):
+            self.chat.rows[-1]['images'] = ['rotated']
+            return stale
+        waits = []
+        def owner(_):
+            waits.append(1)
+            stale.click.assert_not_called()
+            doc.dispose.assert_not_called()
+            if len(waits) == 2:
+                self.stop.touch()
+        self.wait.side_effect = owner
+        with patch('saved_result.observe', side_effect=observe), \
+             patch.object(g, '_full_size_action', side_effect=action):
+            with self.assertRaises(WorkerStopRequested):
+                worker.download_gemini_image(self.chat, self.dest, src)
+        self.assertEqual(len(waits), 2)
+        self.assertEqual(self.chat.sent, sent)
+        self.assertFalse(self.dest.exists())
+        stale.click.assert_not_called()
+        doc.dispose.assert_called_once()
+
+    def test_download_no_original_pixel_proof_cannot_mint_after_hold(self):
+        import saved_result
+        src = self._ready_download()
+        doc, observe = self._download_proof_fixture(src)
+        stale = MagicMock()
+        def action(page, turn, target):
+            self.chat.rows[-1]['images'] = ['rotated']
+            return stale
+        waits=[]
+        def owner(_):
+            waits.append(1)
+            if len(waits)==2:
+                self.stop.touch()
+        self.wait.side_effect=owner
+        with patch('saved_result.observe', side_effect=saved_result.CanvasUnreadable()) as observation, \
+             patch.object(g, '_full_size_action', side_effect=action):
+            with self.assertRaises(WorkerStopRequested):
+                worker.download_gemini_image(self.chat, self.dest, src)
+        observation.assert_called_once()
+        self.assertEqual(len(waits),2)
+        self.assertFalse(self.dest.exists())
+        stale.click.assert_not_called()
+
+    def test_download_changed_document_or_local_file_stays_held(self):
+        for change in ('document', 'local'):
+            with self.subTest(change=change):
+                self.stop.unlink(missing_ok=True)
+                src=self._ready_download()
+                doc, observe=self._download_proof_fixture(src)
+                stale=MagicMock()
+                def action(page,turn,target):
+                    self.chat.rows[-1]['images']=['rotated']
+                    return stale
+                waits=[]
+                def owner(_):
+                    waits.append(1)
+                    if len(waits)==1:
+                        if change=='document': doc.evaluate.return_value=False
+                        else: Path(self.chat._book_source_path).write_bytes(png((140,160)))
+                    else: self.stop.touch()
+                self.wait.side_effect=owner
+                with patch('saved_result.observe',side_effect=observe), patch.object(g,'_full_size_action',side_effect=action):
+                    with self.assertRaises(WorkerStopRequested):
+                        worker.download_gemini_image(self.chat,self.dest,src)
+                self.assertEqual(len(waits),2)
+                self.assertFalse(self.dest.exists())
+                stale.click.assert_not_called()
+
+    def test_download_security_after_continue_is_hard_stop(self):
+        src=self._ready_download()
+        doc,observe=self._download_proof_fixture(src)
+        stale=MagicMock()
+        def action(page,turn,target):
+            self.chat.rows[-1]['images']=['rotated']
+            return stale
+        self.wait.side_effect=lambda _: setattr(self.chat,'alert','Unusual activity detected')
+        with patch('saved_result.observe',side_effect=observe),patch.object(g,'_full_size_action',side_effect=action):
+            with self.assertRaisesRegex(g.Paused,'xác minh'):
+                worker.download_gemini_image(self.chat,self.dest,src)
+        self.wait.assert_called_once()
+        stale.click.assert_not_called()
+        self.assertFalse(self.dest.exists())
+
+    def test_download_timeout_after_click_is_held_without_second_click(self):
+        from contextlib import contextmanager
+        src=self._ready_download()
+        sent=list(self.chat.sent)
+        action=MagicMock()
+        @contextmanager
+        def event(**kwargs):
+            yield MagicMock()
+            raise g.TimeoutError('download event unknown')
+        waits=[]
+        def owner(_):
+            waits.append(1)
+            action.click.assert_called_once()
+            self.assertEqual(self.chat.sent,sent)
+            if len(waits)==2: self.stop.touch()
+        self.wait.side_effect=owner
+        with patch.object(self.chat,'expect_download',side_effect=event),patch.object(g,'_full_size_action',return_value=action):
+            with self.assertRaises(WorkerStopRequested):
+                worker.download_gemini_image(self.chat,self.dest,src)
+        self.assertEqual(len(waits),2)
+        action.click.assert_called_once()
+        self.assertFalse(self.dest.exists())
+
+    def test_download_result_changes_after_event_never_reclicks_or_publishes(self):
+        from contextlib import contextmanager
+        src=self._ready_download()
+        doc,observe=self._download_proof_fixture(src,rotated_same_content=False)
+        action=MagicMock()
+        @contextmanager
+        def event(**kwargs):
+            e=MagicMock()
+            def save(path):
+                Path(path).write_bytes(png(FULL[src]))
+                self.chat.rows[-1]['images']=['two']
+            e.value.save_as.side_effect=save
+            yield e
+        waits=[]
+        def owner(_):
+            waits.append(1)
+            self.assertFalse(self.dest.exists())
+            action.click.assert_called_once()
+            if len(waits)==2: self.stop.touch()
+        self.wait.side_effect=owner
+        with patch('saved_result.observe',side_effect=observe),patch.object(self.chat,'expect_download',side_effect=event),patch.object(g,'_full_size_action',return_value=action):
+            with self.assertRaises(WorkerStopRequested):
+                worker.download_gemini_image(self.chat,self.dest,src)
+        self.assertEqual(len(waits),2)
+        action.click.assert_called_once()
+        self.assertFalse(self.dest.exists())
+
+    def test_download_recovery_never_overwrites_owner_saved_destination(self):
+        src=self._ready_download()
+        doc,observe=self._download_proof_fixture(src)
+        stale=MagicMock()
+        calls=[]
+        def action(page,turn,target):
+            calls.append(1)
+            if len(calls)==1:
+                page.rows[-1]['images']=['two']
+                return stale
+            return page.action(turn,target)
+        saved=png((120,150))
+        def owner(_):
+            self.chat.rows[-1]['images']=[src]
+            self.dest.write_bytes(saved)
+        self.wait.side_effect=owner
+        with patch('saved_result.observe',side_effect=observe),patch.object(g,'_full_size_action',side_effect=action):
+            with self.assertRaises(g.Paused):
+                worker.download_gemini_image(self.chat,self.dest,src)
+        self.wait.assert_called_once()
+        self.assertEqual(self.dest.read_bytes(),saved)
+        stale.click.assert_not_called()
+
+    def test_recovered_worker_protects_fixed_canvas_canonical_saved_during_continue(self):
+        import fixed_canvas as fc
+        self.out.mkdir(exist_ok=True)
+        plan=fc.FixedCanvas(self.out,(120,150))
+        _,observe=self._download_proof_fixture('one')
+        stale=MagicMock()
+        click=MagicMock(side_effect=lambda **kw:setattr(self.chat,'selected','one'))
+        calls=[]
+        def action(page,turn,target):
+            calls.append(target.get_attribute('src'))
+            if len(calls)==1:
+                page.rows[-1]['images']=['two']
+                return stale
+            return MagicMock(click=click)
+        saved=[]
+        def owner(_):
+            self.assertEqual(self.wait.call_count,1)
+            close.assert_not_called()
+            stale.click.assert_not_called()
+            self.assertFalse(self.chat.saved)
+            self.chat.rows[-1]['images']=['one']
+            Image.new('RGB',plan.size,'red').save(self.dest,'PNG',dpi=(300,300))
+            saved.append(self.dest.read_bytes())
+        self.wait.side_effect=owner
+        with fc.scope(plan), patch('saved_result.observe',side_effect=observe), \
+             patch.object(g,'_full_size_action',side_effect=action), \
+             patch.object(worker,'close_browser_context') as close:
+            result=worker.main()
+        self.assertEqual(result,1)
+        self.assertEqual(self.result.call_args.args[0]['job']['state'],'stopped')
+        self.assertIn('giữ ảnh tải gốc',self.result.call_args.args[0]['stop_reason'])
+        self.assertEqual(self.dest.read_bytes(),saved[0])
+        plan.require_final(self.dest,decode=True)
+        raw=plan.raw_path(self.dest)
+        self.assertEqual(raw.read_bytes(),png(FULL['one']))
+        click.assert_called_once()
+        stale.click.assert_not_called()
+        self.assertEqual(self.chat.saved,['one'])
+        self.assertEqual(self.chat.sent,[(FIRST,P1),(FIRST,P2),(FIRST,P3)])
+        with self.csv.open(encoding="utf-8-sig") as stream:
+            self.assertEqual(list(csv.DictReader(stream)),[]) # no worker success for owner's file
+        close.assert_called_once()
+
+    def test_recovered_worker_fixed_canvas_absent_publishes_and_next_page_normal(self):
+        import fixed_canvas as fc
+        self.out.mkdir(exist_ok=True)
+        plan=fc.FixedCanvas(self.out,(120,150))
+        _,observe=self._download_proof_fixture('one')
+        stale=MagicMock()
+        calls=[]
+        def action(page,turn,target):
+            calls.append(page.source)
+            if len(calls)==1:
+                page.rows[-1]['images']=['two']
+                return stale
+            return page.action(turn,target)
+        def owner(_):
+            self.assertEqual(self.wait.call_count,1)
+            self.chat.rows[-1]['images']=['one']
+        self.wait.side_effect=owner
+        with fc.scope(plan), patch('saved_result.observe',side_effect=observe), \
+             patch.object(g,'_full_size_action',side_effect=action), \
+             patch.object(plan,'publish',wraps=plan.publish) as publish:
+            self.assertEqual(worker.main(),0)
+            self.assertEqual([c.kwargs.get('replace',True) for c in publish.call_args_list],[False,True])
+        self.assertEqual(self.chat.saved,['one','two'])
+        self.assertEqual(self.chat.sent,[(name,prompt) for name in (FIRST,SECOND) for prompt in (P1,P2,P3)])
+        for i in (1,2):
+            plan.require_final(self.out/f'{i:05d}_{i:05d}VN.png',decode=True)
+        stale.click.assert_not_called()
+        self.wait.assert_called_once()
+
+    def test_worker_does_not_close_browser_during_changed_result_hold(self):
+        self.chat.evaluate_handle=MagicMock(return_value=MagicMock())
+        self.chat.evaluate_handle.return_value.evaluate.return_value=True
+        _,observe=self._download_proof_fixture('one')
+        stale=MagicMock()
+        calls=[]
+        def action(page,turn,target):
+            if page.source==FIRST and not calls:
+                calls.append(1)
+                page.rows[-1]['images']=['two']
+                return stale
+            return page.action(turn,target)
+        def owner(_):
+            self.assertEqual(self.wait.call_count, 1, "positive proof should resume after one Continue")
+            close.assert_not_called()
+            stale.click.assert_not_called()
+            self.assertFalse(self.chat.saved)
+            self.chat.rows[-1]['images']=['one']
+        self.wait.side_effect=owner
+        with patch('saved_result.observe',side_effect=observe), \
+             patch.object(g,'_full_size_action',side_effect=action), \
+             patch.object(worker,'close_browser_context') as close:
+            self.verify_batch([P1,P2,P3])
+        stale.click.assert_not_called()
+        self.wait.assert_called_once()
+        close.assert_called_once()
+
     def test_late_image_from_other_query(self):
         self.prepare()
         self.history()
