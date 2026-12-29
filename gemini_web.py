@@ -289,6 +289,7 @@ def prepare_image(page, source):
             page._book_saved = None
             page._direct_result = None
             page._download_recovered = False
+            page._text_review_download_proof = None
             page._fresh_source = None
             page._blob_document = None
             page._book_upload_proof = None
@@ -698,8 +699,19 @@ def _interactive(page):
 
 def _pause_for_refusal(page, turn, stage, text, reason, *, observe_existing=False):
     """Keep the confirmed refusal visible until acknowledged; do not resubmit."""
+    automatic_review = (stage == "Tạo ảnh" and getattr(page, "_automatic_batch", False)
+                        and bool(os.environ.get(STOP_FILE_ENV)))
+    if automatic_review:
+        # Confirmed restriction: acknowledgement only, no legacy manual recovery.
+        observe_existing = False
     folder = _log_refusal_response(stage, text, reason, observe_existing=observe_existing)
-    if _interactive(page):
+    if _interactive(page) or automatic_review:
+        if automatic_review:
+            restricted = bool(REFUSAL.search(text) or _TEXT_ONLY_RESTRICTION.search(text))
+            print("Gemini | Tạo ảnh • " +
+                  ("Phản hồi từ chối/hạn chế; chỉ xác nhận đã xem." if restricted else
+                   "Chỉ nhận văn bản; chưa đủ điều kiện kiểm tra ảnh hiện có."),
+                  flush=True)
         # Capture only the final response, not the browser/account/sidebar.
         try:
             if folder is not None:
@@ -725,6 +737,165 @@ def _pause_for_refusal(page, turn, stage, text, reason, *, observe_existing=Fals
         if observe_existing:
             return
     raise ProviderResponseError(stage, reason, folder)
+
+
+
+# Known P3 text-only capability notices are eligible for observe-only review
+# only if they do not also contain a provider restriction marker.
+_TEXT_ONLY_RESTRICTION = re.compile(
+    r"copyright|bản quyền|policy|chính sách|safety|an toàn|vi phạm|restricted|"
+    r"not allowed|prohibited|không được phép|từ chối|hạn chế|"
+    r"unusual (?:traffic|activity)|xác minh|verify you are human|quota|hạn mức", re.I)
+
+
+def _text_only_source_pixels(page):
+    import saved_result
+    source = page.locator(QUERY).first.locator("img:visible")
+    if source.count() != 1:
+        return None
+    return saved_result.pixels(source.first)
+
+
+def _automatic_text_only_review(page, turn, text, prior_history, old):
+    """Observe only the original, already sent P3. Never click or submit."""
+    stage = "Tạo ảnh"
+    reason = "Gemini chỉ trả văn bản"
+    folder = _log_refusal_response(stage, text, reason, observe_existing=True)
+    try:
+        if folder is not None:
+            turn.last.screenshot(path=str(folder / "response.png"), timeout=3000)
+    except (Error, OSError):
+        print("Gemini | Khong luu duoc anh chan doan rieng.", flush=True)
+    source = getattr(page, "_book_source", None)
+    source_path = getattr(page, "_book_source_path", None)
+    fingerprint = getattr(page, "_live_upload_fingerprint", None)
+    chat = getattr(page, "_book_chat", None)
+    document = None
+    original_pixels = None
+    initial_queries = None
+    candidate_uri = None
+    eligible = False
+
+    def checked_guard():
+        try:
+            guard(page, stage)
+        except QuotaExhausted as exc:
+            # The review must never cause an account fallback/replay.
+            raise Paused("Tạo ảnh • Gemini đã hết lượt; kết thúc kiểm tra, không chuyển tài khoản") from exc
+
+    def current_history():
+        checked_guard()
+        if (not source or not source_path or not fingerprint or not chat
+                or page.url != chat or page._book_chat != chat
+                or page._book_source != source
+                or getattr(page, "_book_source_path", None) != source_path
+                or getattr(page, "_live_upload_fingerprint", None) != fingerprint
+                or Path(source_path).name != source
+                or _local_source_fingerprint(source_path) != fingerprint):
+            return None
+        try:
+            h = _history(page)
+        except QuotaExhausted as exc:
+            raise Paused("Tạo ảnh • Gemini đã hết lượt; kết thúc kiểm tra, không chuyển tài khoản") from exc
+        if (not h or not prior_history or len(h[1]) != 3 or len(h[2]) != 3
+                or len(prior_history[1]) != 2 or len(prior_history[2]) != 2
+                or h[0] != source or h[0] != prior_history[0]
+                or h[1][:2] != prior_history[1] or h[2][:2] != prior_history[2]
+                or not _exact_step_prompt(h[1][2], 2)
+                or (initial_queries is not None and tuple(h[1]) != initial_queries)
+                or _TEXT_ONLY_RESTRICTION.search(h[2][2])):
+            return None
+        return h
+
+    try:
+        try:
+            document = page.evaluate_handle("() => document")
+            before = current_history()
+            if before and document.evaluate("d=>d===document"):
+                initial_queries = tuple(before[1])
+                original_pixels = _text_only_source_pixels(page)
+                eligible = bool(original_pixels and current_history() == before
+                                and document.evaluate("d=>d===document"))
+        except (Error, OSError, ValueError, AttributeError, TypeError, KeyError):
+            eligible = False
+        while True:
+            try:
+                page.bring_to_front()
+            except Error:
+                pass
+            print("\nMANUAL_ACTION_REQUIRED", flush=True)
+            print("Gemini • Tạo ảnh • Chỉ nhận văn bản, chưa có ảnh. Giữ nguyên chat. "
+                  "Tiếp tục chỉ kiểm tra ảnh đã xuất hiện; không gửi thêm lệnh. Bấm Dừng để kết thúc.",
+                  flush=True)
+            if not eligible:
+                print("Gemini | Kiểm tra ảnh: chưa đủ bằng chứng nguồn ban đầu.", flush=True)
+            try:
+                wait_for_continue("Chờ kiểm tra ảnh Gemini... ")
+            except EOFError as exc:
+                raise ProviderResponseError(stage, reason, folder) from exc
+            check_stop_requested()
+            checked_guard()
+            if not eligible:
+                continue
+            try:
+                current = current_history()
+                if (not current or not document.evaluate("d=>d===document")
+                        or _text_only_source_pixels(page) != original_pixels):
+                    continue
+                urls = _result_candidates(page)
+                if len(urls) != 1 or urls[0] in old:
+                    continue
+                src = urls[0]
+                if candidate_uri is None:
+                    candidate_uri = src
+                if src != candidate_uri:
+                    # A new candidate cannot replace an earlier unverified one.
+                    continue
+                if (current_history() != current or not document.evaluate("d=>d===document")
+                        or _text_only_source_pixels(page) != original_pixels
+                        or _result_candidates(page) != [src]):
+                    continue
+                # Carry a fresh *already present result* proof (not a new
+                # source baseline) into the original-image download. This also
+                # selects exclusive publication of both RAW and final PNG.
+                previous_direct = getattr(page, "_direct_result", None)
+                page._direct_result = (chat, src)
+                download_proof = _capture_download_proof(page, src)
+                if not download_proof:
+                    page._direct_result = previous_direct
+                    continue
+                accepted = False
+                try:
+                    if (_text_only_source_pixels(page) != original_pixels
+                            or not document.evaluate("d=>d===document")
+                            or current_history() != current or download_proof[0]() != src):
+                        continue
+                    page._text_review_download_proof = download_proof
+                    accepted = True
+                    print("Gemini | Đã xác minh ảnh hiện có trong đúng lượt.", flush=True)
+                    return src
+                finally:
+                    if not accepted:
+                        page._direct_result = previous_direct
+                        try:
+                            download_proof[1].dispose()
+                        except Error:
+                            pass
+            except (Error, OSError, ValueError, AttributeError, TypeError, KeyError):
+                continue
+    finally:
+        if document is not None:
+            try:
+                document.dispose()
+            except Error:
+                pass
+
+
+def _automatic_text_only_eligible(page, image, bound, stage, prompt, text):
+    return (image and bound and stage == "Tạo ảnh" and prompt == IMAGE_PROMPT
+            and getattr(page, "_automatic_batch", False)
+            and bool(os.environ.get(STOP_FILE_ENV))
+            and not REFUSAL.search(text) and not _TEXT_ONLY_RESTRICTION.search(text))
 
 
 def wait_for_missing_turn(page, stage, prompt, counts):
@@ -2133,6 +2304,8 @@ def submit(page, prompt, stage, *, image=False, attached=False, timeout=900, sta
                 if LIMIT.search(text[:350]):
                     raise Paused(f"{stage} • Gemini yêu cầu chờ, chưa xác nhận hết hạn mức")
                 if image and _TEXT_ONLY.search(text):
+                    if _automatic_text_only_eligible(page, image, bound, stage, prompt, text):
+                        return _automatic_text_only_review(page, turn, text, prior_history, old)
                     if (bound and page._book_chat and _interactive(page)
                             and not REFUSAL.search(text) and _history(page)):
                         if not checked_usage:
@@ -2167,6 +2340,8 @@ def submit(page, prompt, stage, *, image=False, attached=False, timeout=900, sta
                     last, since = None, now
                     continue
                 if image and re.search(r"^(?:tôi|mình) chỉ được thiết kế để xử lý và tạo (?:ra )?văn bản\b", text, re.I):
+                    if _automatic_text_only_eligible(page, image, bound, stage, prompt, text):
+                        return _automatic_text_only_review(page, turn, text, prior_history, old)
                     _pause_for_refusal(page, turn, stage, text, "Gemini chỉ trả văn bản")
                 if REFUSAL.search(text):
                     _pause_for_refusal(page, turn, stage, text, "Gemini từ chối yêu cầu")
@@ -2716,10 +2891,13 @@ def download(page, destination, src, normalize, validate):
     original_src = src
     interactive = bool(os.environ.get(STOP_FILE_ENV) and getattr(page, "_automatic_batch", False)
                        and chat and getattr(page, "_book_source", None))
-    proof = None
+    # Only an in-process, positively reviewed result can carry a proof from
+    # the P3 text-only hold. Never mint a replacement if it becomes invalid.
+    proof = getattr(page, "_text_review_download_proof", None)
+    page._text_review_download_proof = None
     proof_diagnostic = {}
-    capture_attempted = False
-    recovered = False
+    capture_attempted = bool(proof)
+    recovered = bool(proof)
     download_events = []
     listening = False
     download_receipt = None
