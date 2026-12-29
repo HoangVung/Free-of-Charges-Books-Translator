@@ -208,6 +208,9 @@ class ComposerSendTests(unittest.TestCase):
         payload, raw, printed = self.read_send_diagnostic('not_ready_before_typing')
         self.assertEqual(payload['phase'], 'send')
         self.assertEqual(payload['reason'], 'not_ready_before_typing')
+        self.assertIn('Chưa xác nhận được thao tác gửi', printed)
+        self.assertNotIn('matched_count', printed)
+        self.assertNotIn('send_controls', printed)
         state = payload['send_controls']
         self.assertTrue(state['editor_found'])
         self.assertTrue(state['composer_found'])

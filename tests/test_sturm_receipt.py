@@ -1,6 +1,10 @@
 import hashlib
 import json
 import unittest
+import io
+import tempfile
+from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import Mock, patch
 from books3_upload_receipt import UploadReceipt
 
@@ -227,6 +231,83 @@ class ReceiptTests(unittest.TestCase):
         self.assertTrue(self.ready())
         self.assertTrue(self.r.shape["source_verified"] and self.r.converted)
         self.assertFalse(self.r.size_ok)
+
+    def test_visible_log_concise_private_receipt_and_success(self):
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()) as output:
+            self.r = UploadReceipt(self.page, self.r.path, diagnostic_directory=directory)
+            self.assertFalse(self.ready())
+            self.assertFalse(self.ready())
+            self.stored_image("sample.jpg",123)
+            self.emit("/process_upload_stream",dict(file_id="file-1",file_name="sample.jpg"),dict(status="completed"))
+            self.assertTrue(self.ready())
+            self.assertTrue(self.ready())
+            visible = output.getvalue()
+            self.assertEqual(visible.count("Đang xác minh ảnh tải lên"), 1)
+            self.assertEqual(visible.count("Đã xác minh ảnh tải lên"), 1)
+            for token in ("{", "awaiting_readback", "source_bytes", "declared_bytes", "terminal_confirmed"):
+                self.assertNotIn(token, visible)
+            root = Path(directory) / "composer-diagnostics"
+            self.assertEqual(list(root.glob("*.json")), [])  # legacy recovery root unaffected
+            files = list((root / "upload-receipts").glob("*.jsonl"))
+            self.assertEqual(len(files), 1)
+            rows = [json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines()]
+            final = rows[-1]
+            self.assertEqual(final, self.r.flags())
+            self.assertTrue(final["complete"] and final["converted"] and final["stored"])
+            self.assertFalse(final["size_ok"])  # valid source-verified conversion
+            self.assertEqual(final["shape"]["source_bytes"], 456)
+            self.assertEqual(final["shape"]["declared_bytes"], 123)
+            raw = files[0].read_text(encoding="utf-8")
+            self.assertNotIn("file-1", raw)
+            self.assertNotIn("sample.jpg", raw)
+
+    def test_visible_log_concise_private_failure(self):
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()) as output:
+            self.r = UploadReceipt(self.page, self.r.path, diagnostic_directory=directory)
+            self.start(123)
+            self.finish()
+            self.assertFalse(self.ready())
+            self.assertFalse(self.ready())
+            visible = output.getvalue()
+            self.assertEqual(visible.count("Không xác minh được ảnh tải lên"), 1)
+            self.assertNotIn("Đã xác minh ảnh tải lên", visible)
+            self.assertNotIn("{", visible)
+            files = list((Path(directory) / "composer-diagnostics" / "upload-receipts").glob("*.jsonl"))
+            self.assertEqual(len(files), 1)
+            final = json.loads(files[0].read_text(encoding="utf-8").splitlines()[-1])
+            self.assertTrue(final["failed"])
+            self.assertEqual(final, self.r.flags())
+
+    def test_legacy_composer_incident_remains_complete_without_visible_json(self):
+        import books34_composer as composer
+        page = Mock()
+        state = {"reason": "ready", "preview_count": 1, "attachment_state": "unconfirmed"}
+        page.evaluate.return_value = state
+        page._book3_receipt = self.r
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()) as output:
+            composer.diagnostic(page, directory, "attachment", "attachment_unconfirmed")
+            visible = output.getvalue()
+            self.assertIn("Ảnh đính kèm chưa được xác nhận", visible)
+            self.assertNotIn("{", visible)
+            self.assertNotIn("awaiting_readback", visible)
+            files = list((Path(directory) / "composer-diagnostics").glob("*.json"))
+            self.assertEqual(len(files), 1)
+            self.assertRegex(files[0].name, r"^[0-9]{19}-[0-9a-f]{8}\.json$")
+            payload = json.loads(files[0].read_text(encoding="utf-8"))
+            self.assertEqual(payload, {"version": 3, "phase": "attachment", "reason": "attachment_unconfirmed", "composer": state, "receipt": self.r.flags()})
+
+    def test_receipt_logging_failure_cannot_change_guard(self):
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()) as output:
+            unavailable = Path(directory) / "file-not-directory"
+            unavailable.write_text("cannot create child")
+            self.r = UploadReceipt(self.page, self.r.path, diagnostic_directory=unavailable)
+            self.assertFalse(self.ready())
+            self.stored_image("sample.jpg",123)
+            self.emit("/process_upload_stream",dict(file_id="file-1",file_name="sample.jpg"),dict(status="completed"))
+            self.assertTrue(self.ready())
+            self.assertTrue(self.ready())
+            self.assertEqual(output.getvalue().count("Không lưu được chẩn đoán tải tệp"), 1)
+            self.assertNotIn("{", output.getvalue())
 
     def test_same_name_and_size_different_source(self):
         self.r.path.read_bytes.return_value=b"z"*456

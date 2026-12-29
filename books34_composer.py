@@ -523,14 +523,14 @@ def _click_upload(page, element, image, *, keyboard=False):
     return True
 
 
-def upload(page, image, timeout=20):
+def upload(page, image, timeout=20, *, diagnostic_directory=None):
     """Resolve related inputs or open the current composer's local file picker."""
     # Upload proof belongs to the current page and exact file, never to a book slot.
     from books3_upload_receipt import UploadReceipt
     previous = vars(page).pop('_book3_receipt', None)
     if previous is not None:
         previous.close()
-    page._book3_receipt = UploadReceipt(page, Path(image))
+    page._book3_receipt = UploadReceipt(page, Path(image), diagnostic_directory=diagnostic_directory)
     deadline = time.monotonic() + timeout
     trigger = before = None
     trigger_attempts = menu_attempts = 0
@@ -643,7 +643,15 @@ def diagnostic(page, directory, phase, reason):
                 'selectors => (' + SEND_PROBE + ')(selectors).state', SEND_SELECTORS)
         except Exception:
             payload['send_controls'] = {'reason': 'probe_failed'}
-    print('⚠ Composer: ' + json.dumps(payload, ensure_ascii=False))
+    phase_labels = {
+        'attachment': 'Ảnh đính kèm chưa được xác nhận',
+        'upload': 'Không hoàn tất thao tác tải ảnh',
+        'page_ready': 'Trang chưa sẵn sàng',
+        'prompt_ready': 'Ô nhập chưa sẵn sàng',
+        'focus': 'Không xác nhận được ô nhập',
+        'send': 'Chưa xác nhận được thao tác gửi',
+    }
+    print('⚠ ChatGPT • ' + phase_labels.get(phase, 'Có lỗi ở ô nhập') + '.', flush=True)
     try:
         folder = Path(directory) / 'composer-diagnostics'
         folder.mkdir(parents=True, exist_ok=True)
