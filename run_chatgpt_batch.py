@@ -818,7 +818,7 @@ def upload_image(page, img, service=None):
     else:
         wait_if_cloudflare(page)
         try:
-            composer.upload(page, img)
+            composer.upload(page, img, diagnostic_directory=DOWNLOAD_FOLDER)
         except composer.UploadQuotaError as exc:
             print("⚠ ChatGPT đã hết lượt tải tệp lên: " + exc.evidence)
             raise QuotaExhaustedError(exc.evidence, detected_at=exc.detected_at,

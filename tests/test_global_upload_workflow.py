@@ -22,9 +22,21 @@ class GlobalUploadTests(unittest.TestCase):
                     patch.object(composer, "_try_upload_input", return_value=True) as upload:
                     composer.upload(page, Path("exact.png"))
                 previous.close.assert_called_once()
-                factory.assert_called_once_with(page, Path("exact.png"))
+                factory.assert_called_once_with(page, Path("exact.png"), diagnostic_directory=None)
                 self.assertIs(page._book3_receipt, receipt)
                 upload.assert_called_once_with(page, Path("exact.png"))
+
+    def test_both_workers_write_receipts_to_current_book_output(self):
+        import run_chatgpt_batch_books34 as specialized
+        for slot in ("book-1", "book-2", "book-3", "book-4"):
+            current = worker if slot in ("book-1", "book-2") else specialized
+            with self.subTest(slot=slot), patch.dict(os.environ, {"BATCH_BOOK_ID": slot}), \
+                 patch.object(current, "DOWNLOAD_FOLDER", f"output-{slot}"), \
+                 patch.object(current, "wait_if_cloudflare"), \
+                 patch.object(composer, "upload") as upload:
+                page = Mock()
+                current.upload_image(page, Path("exact.png"), service="chatgpt")
+                upload.assert_called_once_with(page, Path("exact.png"), diagnostic_directory=f"output-{slot}")
 
     def test_receipt_does_not_trust_thumbnail_and_proof_remains_per_page(self):
         state = dict(reason="ready", preview_count=1, attachment_count=1,

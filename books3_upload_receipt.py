@@ -3,6 +3,9 @@ import hashlib
 from upload_stream_observer import WATCH
 import json
 import re
+import time
+import uuid
+from pathlib import Path
 from urllib.parse import urlsplit
 
 
@@ -17,7 +20,7 @@ def _records(body):
 
 
 class UploadReceipt:
-    def __init__(self, page, path):
+    def __init__(self, page, path, *, diagnostic_directory=None):
         self.page = page
         self.path = path
         self.size = path.stat().st_size
@@ -31,6 +34,15 @@ class UploadReceipt:
         self.finalized = False
         self.name_ok = self.size_ok = self.linked = False
         self.last_flags = None
+        self._last_visible_status = None
+        self._diagnostic_write_warned = False
+        # Keep observations separate from legacy root-level incident JSON.
+        # This local random name contains no provider/file/account identifiers.
+        self._diagnostic_file = (
+            Path(diagnostic_directory) / "composer-diagnostics" / "upload-receipts"
+            / (f"{time.time_ns()}-{uuid.uuid4().hex[:8]}.jsonl")
+            if diagnostic_directory is not None else None
+        )
         self.preview = None
         self.shape = {}
         self.selected = self.converted = False
@@ -306,15 +318,49 @@ class UploadReceipt:
                     finalized=self.finalized, complete=self.complete, failed=self.failed)
 
     def verify(self, probe, state):
+        verified = False
+        try:
+            verified = self._verify(probe, state)
+            return verified
+        finally:
+            # Best-effort presentation/evidence must not change the guard result.
+            try:
+                self._observe(state, verified)
+            except Exception:
+                pass
+
+    def _observe(self, state, verified):
+        if not state["preview_count"]:
+            return
+        flags = self.flags()
+        if flags != self.last_flags:
+            self.last_flags = flags
+            if self._diagnostic_file is not None:
+                try:
+                    self._diagnostic_file.parent.mkdir(parents=True, exist_ok=True)
+                    with self._diagnostic_file.open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps(flags, ensure_ascii=False) + "\n")
+                except (OSError, ValueError, TypeError):
+                    if not self._diagnostic_write_warned:
+                        self._diagnostic_write_warned = True
+                        print("⚠ ChatGPT • Không lưu được chẩn đoán tải tệp.", flush=True)
+        status = "verified" if verified else "failed" if self.failed else "pending"
+        if status != self._last_visible_status:
+            self._last_visible_status = status
+            messages = {
+                "verified": "✓ ChatGPT • Đã xác minh ảnh tải lên.",
+                "failed": "⚠ ChatGPT • Không xác minh được ảnh tải lên.",
+                "pending": "ChatGPT • Đang xác minh ảnh tải lên.",
+            }
+            print(messages[status], flush=True)
+
+    def _verify(self, probe, state):
         self.update()
         try:
             self._stream_result()
         except Exception:
             self.failed=True
             self.shape["observer_unavailable"]=True
-        if state["preview_count"] and self.flags() != self.last_flags:
-            self.last_flags = self.flags()
-            print("ChatGPT • Xác minh tải tệp:", json.dumps(self.last_flags), flush=True)
         if (state["preview_count"] != 1 or state["attachment_state"] != "unconfirmed"
                 or not self.matched or (self.converted and not self.stored)
                 or state["reason"] != "ready" or self.failed or self.awaiting_readback or not (self.complete or self.stream_closed)):

@@ -123,7 +123,7 @@ class Settings(unittest.TestCase):
                 patch.object(worker.composer, "upload") as upload:
             worker.upload_image(page, "a.jpg", service="chatgpt")
             worker.send_prompt(page,"draft",max_send_attempts=1)
-            upload.assert_called_once_with(page, "a.jpg")
+            upload.assert_called_once_with(page, "a.jpg", diagnostic_directory=worker.DOWNLOAD_FOLDER)
             click.assert_called_once_with(page)
             check.assert_not_called()
             wait.assert_not_called()
