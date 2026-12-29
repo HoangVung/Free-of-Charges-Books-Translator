@@ -2746,6 +2746,62 @@ def _result_dimensions(page, media):
         return None
 
 
+
+def _download_observation(provider, page, chat, observation, *, render_viewport=False, viewport_binding=None):
+    """Retry only the already-proven offscreen semantic prompt condition.
+
+    Reuse the existing ordered viewport scanner: it requires all six original
+    turn nodes, raw text and image URIs unchanged throughout the scan.
+    No navigation, new turn, prompt, or download action is issued.
+    """
+    import saved_result
+    try:
+        return saved_result.observe(provider, page, chat, None, None, diagnostic=observation)
+    except ValueError:
+        details = observation.get("history_detail") or {}
+        if (not render_viewport or observation.get("phase") not in ("history", "pixel_or_history_mismatch")
+                or getattr(page, "_book_render_turns", False)
+                or page.url != chat or page._book_chat != chat
+                or viewport_binding is None or not viewport_binding()
+                or not _render_source_turn(page, details, 3)):
+            raise
+        guard(page, "Tải ảnh")
+        if page.url != chat or page._book_chat != chat:
+            raise
+        # The ordered scan's proof is temporary and must never authorize a
+        # later job or change the ordinary pre-dispatch history guard.
+        observation["viewport_recheck_attempted"] = True
+        original_render = getattr(page, "_book_render_turns", False)
+        page._book_render_turns = True
+        try:
+            evidence, identity, media = saved_result.observe(
+                provider, page, chat, None, None, diagnostic=observation)
+            images = page.locator(QUERY).first.locator("img:visible")
+            # Recheck the source after the ordered scan, not merely before it.
+            if (images.count() != 1 or saved_result.pixels(images.first) != evidence["source"]
+                    or page.url != chat or page._book_chat != chat or not viewport_binding()):
+                raise ValueError("source changed during viewport scan")
+            observation["viewport_recheck_verified"] = True
+            return evidence, identity, media
+        finally:
+            page._book_render_turns = original_render
+
+
+def _download_history_diagnostic(target, phase, observation):
+    """Copy only bounded, known category/count fields (no content/URLs)."""
+    details = observation.get("history_detail") or {}
+    target[phase+"_history"] = {
+        k: v for k,v in details.items() if k in (
+            "reason", "query_count", "response_count", "prompt_index",
+            "prompt_dom_reason", "response_index")
+        and isinstance(v,(str,int))
+        and (not isinstance(v,str) or re.fullmatch(r"[a-z0-9_]{1,80}",v))}
+    if observation.get("viewport_recheck_attempted"):
+        target[phase+"_viewport_attempted"] = True
+    if observation.get("viewport_recheck_verified"):
+        target[phase+"_viewport_verified"] = True
+
+
 def _capture_download_proof(page, src, diagnostic=None):
     """One pre-hover in-memory proof; never mint a new baseline after ambiguity."""
     import saved_result
@@ -2766,7 +2822,30 @@ def _capture_download_proof(page, src, diagnostic=None):
                 or Path(path).name != source or _local_source_fingerprint(path) != fingerprint):
             return None
         diagnostic["capture"] = "document"
-        document = page.evaluate_handle("() => document")
+        document = page.evaluate_handle("""() => {
+            const query='user-query,section[data-test-id="user-query"]';
+            const response='model-response,section[data-test-id="model-response"]';
+            const turns=Array.from(document.querySelectorAll(query+','+response));
+            const shape=turns.length===6 && turns.every((n,i)=>n.matches(i%2?response:query));
+            const imgs=turns.flatMap(n=>Array.from(n.querySelectorAll('img')));
+            return {doc:document,viewport:shape ? {turns,raw:turns.map(n=>n.textContent),
+                imgs,uris:imgs.map(n=>n.currentSrc||n.src),url:location.href} : null};
+        }""")
+        def viewport_binding():
+            try:
+                return document.evaluate("""s=>{
+                    if(s.doc!==document || !s.viewport)return false;
+                    const v=s.viewport;
+                    const nodes=Array.from(document.querySelectorAll(
+                        'user-query,model-response,section[data-test-id="user-query"],section[data-test-id="model-response"]'));
+                    const imgs=nodes.flatMap(n=>Array.from(n.querySelectorAll('img')));
+                    return location.href===v.url && nodes.length===6 && nodes.every((n,i)=>
+                        n===v.turns[i] && n.isConnected && n.textContent===v.raw[i]) &&
+                        imgs.length===v.imgs.length && imgs.every((im,i)=>
+                        im===v.imgs[i] && (im.currentSrc||im.src)===v.uris[i]);
+                }""")
+            except (Error, AttributeError, TypeError):
+                return False
         dimensions = _result_dimensions(page, src)
         observation = {}
         try:
@@ -2774,11 +2853,12 @@ def _capture_download_proof(page, src, diagnostic=None):
                 provider, page, chat, None, None, diagnostic=observation)
         finally:
             diagnostic["capture"] = observation.get("phase", "observation")
-        if (media != src or not document.evaluate("d=>d===document")
+            _download_history_diagnostic(diagnostic, "capture", observation)
+        if (media != src or not document.evaluate("d=>d.doc===document")
                 or (dimensions is not None and _result_dimensions(page, src) != dimensions)):
             return None
 
-        def recheck():
+        def recheck(*, allow_viewport_recheck=False):
             guard(page, "Tải ảnh")
             diagnostic["recheck"] = "source_or_document_binding"
             try:
@@ -2788,14 +2868,17 @@ def _capture_download_proof(page, src, diagnostic=None):
                         or getattr(page, "_book_source_path", None) != path
                         or getattr(page, "_live_upload_fingerprint", None) != fingerprint
                         or _local_source_fingerprint(path) != fingerprint
-                        or not document.evaluate("d=>d===document")):
+                        or not document.evaluate("d=>d.doc===document")
+                        or (allow_viewport_recheck and not viewport_binding())):
                     return None
                 observation = {}
                 try:
-                    observed, current_identity, current_media = saved_result.observe(
-                        provider, page, chat, None, None, diagnostic=observation)
+                    observed, current_identity, current_media = _download_observation(
+                        provider, page, chat, observation, render_viewport=allow_viewport_recheck,
+                        viewport_binding=viewport_binding)
                 finally:
                     diagnostic["recheck"] = observation.get("phase", "observation")
+                    _download_history_diagnostic(diagnostic, "recheck", observation)
                 if observed.get("source") != evidence.get("source"):
                     diagnostic["recheck"] = "source_pixels_differ"
                 elif observed.get("result") != evidence.get("result"):
@@ -2806,8 +2889,9 @@ def _capture_download_proof(page, src, diagnostic=None):
                     diagnostic["recheck"] = "result_dimensions_differ"
                 if (observed == evidence and current_identity == identity
                         and (dimensions is None or _result_dimensions(page, current_media) == dimensions)
-                        and document.evaluate("d=>d===document") and page.url == chat
-                        and _local_source_fingerprint(path) == fingerprint):
+                        and document.evaluate("d=>d.doc===document") and page.url == chat
+                        and _local_source_fingerprint(path) == fingerprint
+                        and (not allow_viewport_recheck or viewport_binding())):
                     diagnostic["recheck"] = "verified"
                     return current_media
             except (Error, OSError, ValueError, AttributeError, TypeError, KeyError):
@@ -2828,7 +2912,7 @@ def _capture_download_proof(page, src, diagnostic=None):
 
 
 
-def _download_original_status(download, page, raw_bytes, proof):
+def _download_original_status(download, page, raw_bytes, proof, diagnostic=None):
     """Bind the one observed download to the original decoded browser result.
 
     Different-size/full-resolution images, unavailable pixel proof, animated
@@ -2846,6 +2930,9 @@ def _download_original_status(download, page, raw_bytes, proof):
             return "original_pixels_unavailable"
         with Image.open(BytesIO(raw_bytes)) as image:
             width, height = image.size
+            if diagnostic is not None:
+                diagnostic["preview_dimensions"] = list(proof[3])
+                diagnostic["download_dimensions"] = [width,height]
             if (width, height) != proof[3]:
                 return "download_dimensions_differ"
             if (min(width, height) < 80 or width * height > 24000000
@@ -2902,6 +2989,7 @@ def download(page, destination, src, normalize, validate):
     listening = False
     download_receipt = None
     download_url = None
+    viewport_retry_attempted = False
 
     def record_download(event):
         download_events.append(event)
@@ -3015,7 +3103,29 @@ def download(page, destination, src, normalize, validate):
             raise DownloadIdentityChanged("Tải ảnh • kết quả đã đổi, không bấm tải")
         return action
 
-    def wait_recheck(reason, *, allow_changed_uri):
+    def after_download_candidate():
+        nonlocal recovered, viewport_retry_attempted
+        if not proof:
+            return None
+        candidate = proof[0]()
+        if candidate:
+            return candidate
+        details = proof_diagnostic.get("recheck_history") or {}
+        if (not same_event() or viewport_retry_attempted
+                or details.get("reason") != "prompt_mismatch"
+                or details.get("prompt_dom_reason") != "semantic_prompt_or_outside_text_mismatch"
+                or details.get("query_count") != 3 or details.get("response_count") != 3):
+            return None
+        # One bounded viewport scan when the ordinary exact proof failed
+        # for the specifically recognized offscreen-prompt condition.
+        viewport_retry_attempted = True
+        candidate = proof[0](allow_viewport_recheck=True)
+        if candidate and same_event():
+            recovered = True  # preserve any competing RAW/canonical
+            return candidate
+        return None
+
+    def wait_recheck(reason, *, allow_changed_uri, completed_event=False):
         nonlocal src, recovered, capture_attempted
         capture_attempted = True
         while True:
@@ -3024,7 +3134,7 @@ def download(page, destination, src, normalize, validate):
             guard(page, "Tải ảnh")
             # A missing/tainted original pixel proof cannot be created after
             # the change. No automatic adoption of another image or chat.
-            candidate = proof[0]() if proof else None
+            candidate = after_download_candidate() if completed_event else (proof[0]() if proof else None)
             changed_allowed = allow_changed_uri() if callable(allow_changed_uri) else allow_changed_uri
             if candidate and (candidate == src or (direct and changed_allowed)):
                 src = candidate
@@ -3057,7 +3167,7 @@ def download(page, destination, src, normalize, validate):
             download_url = download_receipt.url
             download_receipt.save_as(str(raw))
             raw_bytes = raw.read_bytes()
-            receipt_status = _download_original_status(download_receipt, page, raw_bytes, proof)
+            receipt_status = _download_original_status(download_receipt, page, raw_bytes, proof, proof_diagnostic)
             original_pixels = receipt_status == "original_pixels_verified"
             png.write_bytes(normalize(raw_bytes))
             if not validate(png):
@@ -3071,7 +3181,7 @@ def download(page, destination, src, normalize, validate):
                     if (src != clicked_src and not (original_pixels and same_event())):
                         raise DownloadIdentityChanged("Tải ảnh • biên nhận tải ảnh không còn duy nhất")
                     if interactive and (set(candidates(latest_responses(page))) != {src}
-                                        or (proof and proof[0]() != src)):
+                                        or (proof and after_download_candidate() != src)):
                         raise DownloadIdentityChanged("Tải ảnh • kết quả đổi sau khi bấm tải")
                     break
                 except DownloadIdentityChanged:
@@ -3081,7 +3191,7 @@ def download(page, destination, src, normalize, validate):
                     # is acceptable ONLY if the downloaded pixels and the
                     # current unique result independently match our original
                     # in-memory proof. Never invoke the download action again.
-                    candidate = proof[0]() if original_pixels and same_event() and proof else None
+                    candidate = after_download_candidate() if original_pixels and same_event() and proof else None
                     if candidate and candidate != src:
                         src = candidate
                         recovered = True
@@ -3101,9 +3211,15 @@ def download(page, destination, src, normalize, validate):
                           receipt_status + "; " +
                           ("single_event_verified" if same_event() else "event_count_unverified") +
                           "; capture=" + proof_diagnostic.get("capture", "not_observed") +
-                          "; recheck=" + proof_diagnostic.get("recheck", "not_observed"), flush=True)
+                          "; recheck=" + proof_diagnostic.get("recheck", "not_observed") +
+                          "; history=" + json.dumps(proof_diagnostic.get("recheck_history", {}),
+                                                   ensure_ascii=True,separators=(",",":")) +
+                          "; preview=" + str(proof_diagnostic.get("preview_dimensions", "unknown")) +
+                          "; downloaded=" + str(proof_diagnostic.get("download_dimensions", "unknown")),
+                          flush=True)
                     wait_recheck("downloaded_result_unverified",
-                                 allow_changed_uri=lambda: original_pixels and same_event())
+                                 allow_changed_uri=lambda: original_pixels and same_event(),
+                                 completed_event=True)
             if live or recovered:
                 # A human may have saved the file while the worker was held.
                 # Recovery must never overwrite that competing output.
