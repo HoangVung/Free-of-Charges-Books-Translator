@@ -131,7 +131,20 @@ def observe(g,page,url,email,manual,diagnostic=None):
         candidate=g._manual_source_candidate(page,users,require_generic=False)
         require(candidate and candidate[0]==page._book_source and candidate[1]==url)
         page._book_manual_source_attestation=candidate
-    history=g._history(page)
+    def observed_history():
+        # Keep the short, bounded categories for callers; never export the
+        # actual prompt/answer or the verbose per-node diagnostic object.
+        details = {}
+        history = g._history(page, details)
+        if diagnostic is not None:
+            diagnostic["history_detail"] = {k: details[k] for k in (
+                "reason", "query_count", "response_count", "prompt_index",
+                "prompt_dom_reason", "response_index") if k in details}
+        if history and (len(history[1]) != 3 or len(history[2]) != 3):
+            if diagnostic is not None:
+                diagnostic["history_detail"]["reason"] = "not_exact_three_turns"
+        return history
+    history=observed_history()
     require(history and len(history[1])==3 and len(history[2])==3)
     urls=g._result_candidates(page)
     require(len(urls)==1)
@@ -141,7 +154,7 @@ def observe(g,page,url,email,manual,diagnostic=None):
     mark("result_pixels")
     result=pixels(matches[0])
     mark("pixel_or_history_mismatch")
-    require(result!=src_hash and page.url==url and g._history(page)==history)
+    require(result!=src_hash and page.url==url and observed_history()==history)
     if email is not None:
         require(visible_identity(page,'gemini')[0].strip().casefold()==email)
     require(page.url==url==page._book_chat)

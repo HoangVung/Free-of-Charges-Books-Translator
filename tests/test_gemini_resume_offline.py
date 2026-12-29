@@ -1065,6 +1065,109 @@ class Recovery(unittest.TestCase):
         self.assertFalse(self.dest.exists())
 
 
+
+    def _viewport_download_case(self, scenario):
+        from contextlib import contextmanager
+        src=self._ready_download()
+        self.chat.rows[0]["images"]=[self.chat.rows[0]["src"]]
+        original_source=self.chat.rows[0]["src"]
+        doc,observe=self._download_proof_fixture(src)
+        held=False
+        sent=list(self.chat.sent)
+        action=MagicMock()
+
+        def observed(provider,page,url,email,manual,diagnostic=None):
+            if held and not page._book_render_turns and scenario!="stable":
+                if diagnostic is not None:
+                    diagnostic["phase"]="history"
+                    diagnostic["history_detail"]={
+                        "reason":"response_count_or_dom_order" if scenario=="count_changed" else "prompt_mismatch",
+                        "prompt_dom_reason":"semantic_prompt_or_outside_text_mismatch",
+                        "query_count":3,"response_count":2 if scenario=="count_changed" else 3,
+                        "prompt_index":1}
+                raise ValueError("offscreen fixture")
+            evidence,identity,media=observe(provider,page,url,email,manual)
+            if held and scenario=="history_changed":
+                evidence["history"]=("changed",)
+            return evidence,identity,media
+
+        @contextmanager
+        def event(**kwargs):
+            e=MagicMock()
+            e.value.page=self.chat
+            e.value.url="blob:https://gemini.google.com/offline-full"
+            def save(path):
+                nonlocal held
+                # Full-size artifact intentionally has different dimensions.
+                Path(path).write_bytes(png((840,480)))
+                self.chat.emit_download(e.value)
+                held=True
+                if scenario=="duplicate_event":
+                    self.chat.emit_download(MagicMock())
+                if scenario=="rotated":
+                    self.chat.rows[-1]["images"]=["rotated"]
+            e.value.save_as.side_effect=save
+            yield e
+
+        def source_pixels(_):
+            return "different" if scenario=="source_changed" else original_source
+        def owner(_):
+            action.click.assert_called_once()
+            self.assertEqual(self.chat.sent,sent)
+            self.assertFalse(self.dest.exists())
+            self.stop.touch()
+        self.wait.side_effect=owner
+        with patch('saved_result.observe',side_effect=observed), \
+             patch('saved_result.pixels',side_effect=source_pixels), \
+             patch.object(g,'_render_source_turn',return_value=scenario!="node_changed") as render, \
+             patch.dict(FULL,{"rotated":FULL[src]}), \
+             patch.object(self.chat,'expect_download',side_effect=event), \
+             patch.object(g,'_full_size_action',return_value=action):
+            if scenario in ("verified","stable"):
+                worker.download_gemini_image(self.chat,self.dest,src)
+                self.assertTrue(self.dest.exists())
+                self.assertEqual(self.chat._download_recovered,scenario=="verified")
+                with Image.open(self.dest) as im:
+                    self.assertEqual(im.size,(840,480))
+                self.wait.assert_not_called()
+            else:
+                with self.assertRaises(WorkerStopRequested):
+                    worker.download_gemini_image(self.chat,self.dest,src)
+                self.assertFalse(self.dest.exists())
+                self.wait.assert_called_once()
+            if scenario in ("stable","duplicate_event","count_changed","rotated"):
+                render.assert_not_called()
+            else:
+                render.assert_called_once()
+        action.click.assert_called_once()
+        self.assertEqual(self.chat.sent,sent)
+        self.assertFalse(self.chat._book_render_turns)
+        self.assertFalse(self.chat.download_listeners)
+
+    def test_viewport_exact_history_same_uri_full_resolution_accepts_one_event(self):
+        self._viewport_download_case("verified")
+
+    def test_viewport_stable_uri_old_full_resolution_route_unchanged(self):
+        self._viewport_download_case("stable")
+
+    def test_viewport_removed_or_added_turn_stays_held(self):
+        self._viewport_download_case("count_changed")
+
+    def test_viewport_changed_history_stays_held(self):
+        self._viewport_download_case("history_changed")
+
+    def test_viewport_changed_source_stays_held(self):
+        self._viewport_download_case("source_changed")
+
+    def test_viewport_invalid_node_scan_stays_held(self):
+        self._viewport_download_case("node_changed")
+
+    def test_viewport_rotated_uri_different_dimensions_stays_held(self):
+        self._viewport_download_case("rotated")
+
+    def test_viewport_multiple_download_events_stays_held(self):
+        self._viewport_download_case("duplicate_event")
+
     def test_completed_download_rotated_uri_exact_receipt_auto_publishes_once(self):
         self._completed_download_rotation("verified")
 
