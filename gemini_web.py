@@ -2551,7 +2551,27 @@ class DownloadIdentityChanged(Paused):
     """The current result cannot be associated with the original download."""
 
 
-def _capture_download_proof(page, src):
+def _result_dimensions(page, media):
+    # Optional additional evidence for the new download-receipt path.
+    # If unavailable, retain the existing source/history/pixel proof rather
+    # than turning the ordinary stable-URI route into a weaker no-proof path.
+    try:
+        images = latest_responses(page).locator("img:visible")
+        matches = [img for img in images.all()
+                   if img.evaluate("im=>im.currentSrc||im.src") == media]
+        if len(matches) != 1:
+            return None
+        size = matches[0].evaluate("im=>[im.naturalWidth,im.naturalHeight]")
+        if (not isinstance(size, list) or len(size) != 2
+                or any(type(i) is not int for i in size)
+                or min(size) < 80 or size[0] * size[1] > 24000000):
+            return None
+        return tuple(size)
+    except (Error, AttributeError, TypeError, ValueError):
+        return None
+
+
+def _capture_download_proof(page, src, diagnostic=None):
     """One pre-hover in-memory proof; never mint a new baseline after ambiguity."""
     import saved_result
     import sys
@@ -2564,17 +2584,28 @@ def _capture_download_proof(page, src):
     attestation = getattr(page, "_book_manual_source_attestation", None)
     document = None
     keep = False
+    diagnostic = diagnostic if diagnostic is not None else {}
+    diagnostic["capture"] = "source_binding"
     try:
         if (not source or not path or not fingerprint or not chat or page.url != chat
                 or Path(path).name != source or _local_source_fingerprint(path) != fingerprint):
             return None
+        diagnostic["capture"] = "document"
         document = page.evaluate_handle("() => document")
-        evidence, identity, media = saved_result.observe(provider, page, chat, None, None)
-        if media != src or not document.evaluate("d=>d===document"):
+        dimensions = _result_dimensions(page, src)
+        observation = {}
+        try:
+            evidence, identity, media = saved_result.observe(
+                provider, page, chat, None, None, diagnostic=observation)
+        finally:
+            diagnostic["capture"] = observation.get("phase", "observation")
+        if (media != src or not document.evaluate("d=>d===document")
+                or (dimensions is not None and _result_dimensions(page, src) != dimensions)):
             return None
 
         def recheck():
             guard(page, "Tải ảnh")
+            diagnostic["recheck"] = "source_or_document_binding"
             try:
                 if (page.url != chat or page._book_chat != chat or page._book_source != source
                         or getattr(page, "_direct_result", None) != direct
@@ -2584,18 +2615,33 @@ def _capture_download_proof(page, src):
                         or _local_source_fingerprint(path) != fingerprint
                         or not document.evaluate("d=>d===document")):
                     return None
-                observed, current_identity, current_media = saved_result.observe(
-                    provider, page, chat, None, None)
+                observation = {}
+                try:
+                    observed, current_identity, current_media = saved_result.observe(
+                        provider, page, chat, None, None, diagnostic=observation)
+                finally:
+                    diagnostic["recheck"] = observation.get("phase", "observation")
+                if observed.get("source") != evidence.get("source"):
+                    diagnostic["recheck"] = "source_pixels_differ"
+                elif observed.get("result") != evidence.get("result"):
+                    diagnostic["recheck"] = "result_pixels_differ"
+                elif observed.get("history") != evidence.get("history") or current_identity != identity:
+                    diagnostic["recheck"] = "history_differ"
+                elif dimensions is not None and _result_dimensions(page, current_media) != dimensions:
+                    diagnostic["recheck"] = "result_dimensions_differ"
                 if (observed == evidence and current_identity == identity
+                        and (dimensions is None or _result_dimensions(page, current_media) == dimensions)
                         and document.evaluate("d=>d===document") and page.url == chat
                         and _local_source_fingerprint(path) == fingerprint):
+                    diagnostic["recheck"] = "verified"
                     return current_media
             except (Error, OSError, ValueError, AttributeError, TypeError, KeyError):
                 pass
             return None
 
         keep = True
-        return recheck, document
+        diagnostic["capture"] = "verified"
+        return recheck, document, evidence["result"], dimensions
     except (Error, OSError, ValueError, AttributeError, TypeError, KeyError):
         return None
     finally:
@@ -2604,6 +2650,38 @@ def _capture_download_proof(page, src):
                 document.dispose()
             except Error:
                 pass
+
+
+
+def _download_original_status(download, page, raw_bytes, proof):
+    """Bind the one observed download to the original decoded browser result.
+
+    Different-size/full-resolution images, unavailable pixel proof, animated
+    files, or cross-page events cannot provide this stronger evidence.
+    Never search a browser artifact directory or fetch a new image.
+    """
+    if not proof:
+        return "original_proof_unavailable"
+    try:
+        from io import BytesIO
+        from PIL import Image
+        if download.page is not page:
+            return "event_owner_unverified"
+        if not proof[3] or not re.fullmatch(r"[a-f0-9]{64}", proof[2]):
+            return "original_pixels_unavailable"
+        with Image.open(BytesIO(raw_bytes)) as image:
+            width, height = image.size
+            if (width, height) != proof[3]:
+                return "download_dimensions_differ"
+            if (min(width, height) < 80 or width * height > 24000000
+                    or getattr(image, "n_frames", 1) != 1):
+                return "download_image_shape_unverified"
+            image.load()
+            return ("original_pixels_verified" if
+                    hashlib.sha256(image.convert("RGBA").tobytes()).hexdigest() == proof[2]
+                    else "download_pixels_differ")
+    except (Error, OSError, ValueError, TypeError, AttributeError, IndexError):
+        return "download_pixels_unreadable"
 
 
 def _hold_download(page, reason, *, uncertain_click=False):
@@ -2639,8 +2717,22 @@ def download(page, destination, src, normalize, validate):
     interactive = bool(os.environ.get(STOP_FILE_ENV) and getattr(page, "_automatic_batch", False)
                        and chat and getattr(page, "_book_source", None))
     proof = None
+    proof_diagnostic = {}
     capture_attempted = False
     recovered = False
+    download_events = []
+    listening = False
+    download_receipt = None
+    download_url = None
+
+    def record_download(event):
+        download_events.append(event)
+
+    def same_event():
+        return (listening and len(download_events) == 1
+                and download_events[0] is download_receipt
+                and isinstance(download_url, str) and bool(download_url.strip())
+                and download_receipt.url == download_url and download_receipt.page is page)
 
     def check_chat():
         if live:
@@ -2678,7 +2770,7 @@ def download(page, destination, src, normalize, validate):
             capture_attempted = True
             # Existing live attestation already pins nodes and cannot be renewed.
             if not live:
-                proof = _capture_download_proof(page, src)
+                proof = _capture_download_proof(page, src, proof_diagnostic)
         target = imgs.nth(index)
         try:
             deadline = time.monotonic() + 30
@@ -2755,7 +2847,8 @@ def download(page, destination, src, normalize, validate):
             # A missing/tainted original pixel proof cannot be created after
             # the change. No automatic adoption of another image or chat.
             candidate = proof[0]() if proof else None
-            if candidate and (candidate == src or (direct and allow_changed_uri)):
+            changed_allowed = allow_changed_uri() if callable(allow_changed_uri) else allow_changed_uri
+            if candidate and (candidate == src or (direct and changed_allowed)):
                 src = candidate
                 recovered = True
                 return
@@ -2772,18 +2865,33 @@ def download(page, destination, src, normalize, validate):
                 wait_recheck("result_or_action_unverified", allow_changed_uri=True)
         with tempfile.TemporaryDirectory(dir=path.parent) as folder:
             raw, png = Path(folder) / "raw", Path(folder) / "verified.png"
+            # Keep a scoped event count as well as expect_download's exact
+            # receipt. Multiple downloads must never authorize a URI rebind.
+            if interactive:
+                page.on("download", record_download)
+                listening = True
             with page.expect_download(timeout=DOWNLOAD_EVENT_TIMEOUT) as event:
                 phase = "bấm nút tải"
                 action.click(timeout=DOWNLOAD_CLICK_TIMEOUT)
                 phase = "chờ Chrome bắt đầu tải"
             phase = "lưu và kiểm tra ảnh"
-            event.value.save_as(str(raw))
-            png.write_bytes(normalize(raw.read_bytes()))
+            download_receipt = event.value
+            download_url = download_receipt.url
+            download_receipt.save_as(str(raw))
+            raw_bytes = raw.read_bytes()
+            receipt_status = _download_original_status(download_receipt, page, raw_bytes, proof)
+            original_pixels = receipt_status == "original_pixels_verified"
+            png.write_bytes(normalize(raw_bytes))
             if not validate(png):
                 raise ValueError("PNG không hợp lệ")
+            clicked_src = src
             while True:
                 try:
                     check_chat()
+                    if interactive and (download_receipt.page is not page or len(download_events) > 1):
+                        raise DownloadIdentityChanged("Tải ảnh • biên nhận tải ảnh không duy nhất hoặc sai trang")
+                    if (src != clicked_src and not (original_pixels and same_event())):
+                        raise DownloadIdentityChanged("Tải ảnh • biên nhận tải ảnh không còn duy nhất")
                     if interactive and (set(candidates(latest_responses(page))) != {src}
                                         or (proof and proof[0]() != src)):
                         raise DownloadIdentityChanged("Tải ảnh • kết quả đổi sau khi bấm tải")
@@ -2791,8 +2899,33 @@ def download(page, destination, src, normalize, validate):
                 except DownloadIdentityChanged:
                     if not interactive:
                         raise
-                    # The file is staged, so never re-click the download action.
-                    wait_recheck("downloaded_result_unverified", allow_changed_uri=False)
+                    # The completed event's bytes are staged. A rotated URI
+                    # is acceptable ONLY if the downloaded pixels and the
+                    # current unique result independently match our original
+                    # in-memory proof. Never invoke the download action again.
+                    candidate = proof[0]() if original_pixels and same_event() and proof else None
+                    if candidate and candidate != src:
+                        src = candidate
+                        recovered = True
+                        # Re-run every existing check, including guard(), before
+                        # publication. If it changes again, fail closed below.
+                        try:
+                            check_chat()
+                            if (set(candidates(latest_responses(page))) == {src}
+                                    and proof[0]() == src and same_event()):
+                                print("Gemini | live download diagnostic: original_download_pixels_reverified", flush=True)
+                                break
+                        except DownloadIdentityChanged:
+                            pass
+                    # Continue may reobserve the same completed event. A new
+                    # URI needs exact raw-pixel evidence, never just a new DOM.
+                    print("Gemini | live download receipt: " +
+                          receipt_status + "; " +
+                          ("single_event_verified" if same_event() else "event_count_unverified") +
+                          "; capture=" + proof_diagnostic.get("capture", "not_observed") +
+                          "; recheck=" + proof_diagnostic.get("recheck", "not_observed"), flush=True)
+                    wait_recheck("downloaded_result_unverified",
+                                 allow_changed_uri=lambda: original_pixels and same_event())
             if live or recovered:
                 # A human may have saved the file while the worker was held.
                 # Recovery must never overwrite that competing output.
@@ -2813,6 +2946,11 @@ def download(page, destination, src, normalize, validate):
                 guard(page, "Tải ảnh")
         raise Paused(f"Tải ảnh • lỗi ở bước {phase} ({type(exc).__name__}); giữ nguyên tệp cũ") from exc
     finally:
+        if listening:
+            try:
+                page.remove_listener("download", record_download)
+            except Error:
+                pass
         if proof:
             try:
                 proof[1].dispose()
