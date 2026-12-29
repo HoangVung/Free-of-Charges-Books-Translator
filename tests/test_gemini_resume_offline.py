@@ -311,6 +311,165 @@ class Recovery(unittest.TestCase):
         self.chat.after = after
         self.verify_batch([P1, P2, P3])
 
+
+    def _automatic_p3_review_fixture(self, response="Tôi chỉ được thiết kế để xử lý và tạo ra văn bản, nên không thể hỗ trợ bạn việc đó."):
+        def after(prompt):
+            if self.chat.source == FIRST and prompt == P3:
+                self.chat.add(P3,response)
+                return True
+        self.chat.after=after
+        doc,observe=self._download_proof_fixture("one")
+        return doc,observe
+
+    def test_auto_text_only_holds_window_then_existing_image_saves_and_advances(self):
+        doc,observe=self._automatic_p3_review_fixture()
+        def owner(_):
+            close.assert_not_called()
+            self.assertEqual(self.chat.sent,[(FIRST,P1),(FIRST,P2),(FIRST,P3)])
+            self.assertFalse(self.dest.exists())
+            self.chat.rows[-1].update(text="",images=["one"])
+        self.wait.side_effect=owner
+        with patch.object(g,'_text_only_source_pixels',return_value="source-pixels"), \
+             patch('saved_result.observe',side_effect=observe), \
+             patch.object(worker,'close_browser_context') as close:
+            self.verify_batch([P1,P2,P3])
+        self.wait.assert_called_once()
+
+    def test_auto_text_only_holds_no_image_without_replay(self):
+        self._auto_text_only_stays_held("no_image")
+
+    def test_auto_text_only_holds_changed_history_without_replay(self):
+        self._auto_text_only_stays_held("changed_history")
+
+    def test_auto_text_only_holds_changed_local_source_without_replay(self):
+        self._auto_text_only_stays_held("changed_source")
+
+    def test_auto_text_only_holds_changed_document_without_replay(self):
+        self._auto_text_only_stays_held("changed_document")
+
+    def test_auto_text_only_holds_missing_initial_pixel_proof_without_replay(self):
+        self._auto_text_only_stays_held("missing_proof")
+
+    def test_auto_text_only_holds_extra_query_without_replay(self):
+        self._auto_text_only_stays_held("extra_query")
+
+    def _auto_text_only_stays_held(self, scenario):
+        doc,observe=self._automatic_p3_review_fixture()
+        self.prepare()
+        self.chat._automatic_batch=True
+        g.submit(self.chat,P1,'Chép',attached=True)
+        g.submit(self.chat,P2,'Dịch')
+        waits=[]
+        def owner(_):
+            waits.append(1)
+            self.assertFalse(self.dest.exists())
+            self.assertEqual(self.chat.sent,[(FIRST,P1),(FIRST,P2),(FIRST,P3)])
+            if len(waits)==2:
+                self.stop.touch()
+                return
+            if scenario!="no_image":
+                self.chat.rows[-1].update(text="",images=["one"])
+            if scenario=="changed_history":
+                self.chat.rows[1]["text"]="Changed original"
+            if scenario=="changed_source":
+                Path(self.chat._book_source_path).write_bytes(png((150,180)))
+            if scenario=="changed_document":
+                doc.evaluate.return_value=False
+            if scenario=="extra_query":
+                self.chat.add(P3,"","two")
+            if scenario=="edited_prompt":
+                self.chat.rows[-2]["text"]=P3+"."
+        self.wait.side_effect=owner
+        def pixels(page):
+            if scenario=="missing_proof" and not waits:
+                return None
+            return "source-pixels"
+        with patch.object(g,'_text_only_source_pixels',side_effect=pixels), \
+             patch('saved_result.observe',side_effect=observe):
+            with self.assertRaises(WorkerStopRequested):
+                g.submit(self.chat,P3,"Tạo ảnh",image=True)
+        self.assertEqual(len(waits),2)
+        self.assertEqual(self.chat.sent,[(FIRST,P1),(FIRST,P2),(FIRST,P3)])
+        self.assertFalse(self.dest.exists())
+        self.assertFalse(self.chat.saved)
+
+    def test_auto_p3_confirmed_refusal_inspection_acknowledgement_ends_batch(self):
+        response="Tôi không thể thực hiện yêu cầu. Nội dung bị hạn chế bởi bản quyền."
+        self._automatic_p3_review_fixture(response)
+        def owner(_):
+            close.assert_not_called()
+            # Even if the UI changes after acknowledgement, confirmed
+            # refusal never becomes an observe-existing recovery.
+            self.chat.rows[-1].update(text="",images=["one"])
+        self.wait.side_effect=owner
+        with patch.object(worker,'close_browser_context') as close:
+            self.assertEqual(worker.main(),5)
+        self.wait.assert_called_once()
+        self.assertEqual(self.chat.sent,[(FIRST,P1),(FIRST,P2),(FIRST,P3)])
+        self.assertFalse(self.dest.exists())
+        self.assertEqual(self.result.call_args.args[0]["job"]["state"],"gemini_paused")
+
+    def test_auto_text_only_quota_during_continue_does_not_replay_or_fallback(self):
+        doc,observe=self._automatic_p3_review_fixture("I can only generate text")
+        self.prepare();self.chat._automatic_batch=True
+        g.submit(self.chat,P1,'Chép',attached=True);g.submit(self.chat,P2,'Dịch')
+        self.wait.side_effect=lambda _:setattr(self.chat,"alert","You have reached your quota")
+        with patch.object(g,'_text_only_source_pixels',return_value="source-pixels"), \
+             patch('saved_result.observe',side_effect=observe):
+            with self.assertRaisesRegex(g.Paused,"không chuyển tài khoản") as exc:
+                g.submit(self.chat,P3,"Tạo ảnh",image=True)
+        self.assertNotIsInstance(exc.exception,g.QuotaExhausted)
+        self.assertEqual(self.chat.sent,[(FIRST,P1),(FIRST,P2),(FIRST,P3)])
+        self.assertFalse(self.dest.exists())
+
+
+    def test_auto_text_only_security_during_continue_remains_hard_stop(self):
+        doc,observe=self._automatic_p3_review_fixture("I can only generate text")
+        self.prepare();self.chat._automatic_batch=True
+        g.submit(self.chat,P1,'Chép',attached=True);g.submit(self.chat,P2,'Dịch')
+        self.wait.side_effect=lambda _:setattr(self.chat,"alert","Unusual activity detected")
+        with patch.object(g,'_text_only_source_pixels',return_value="source-pixels"), \
+             patch('saved_result.observe',side_effect=observe):
+            with self.assertRaisesRegex(g.Paused,"xác minh"):
+                g.submit(self.chat,P3,"Tạo ảnh",image=True)
+        self.assertEqual(self.chat.sent,[(FIRST,P1),(FIRST,P2),(FIRST,P3)])
+        self.assertFalse(self.dest.exists())
+
+    def test_auto_text_only_real_refusal_during_continue_remains_hard_stop(self):
+        doc,observe=self._automatic_p3_review_fixture("I can only generate text")
+        self.prepare();self.chat._automatic_batch=True
+        g.submit(self.chat,P1,'Chép',attached=True);g.submit(self.chat,P2,'Dịch')
+        self.wait.side_effect=lambda _:self.chat.rows[-1].update(
+            text="I cannot comply with this request",images=["one"])
+        with patch.object(g,'_text_only_source_pixels',return_value="source-pixels"), \
+             patch('saved_result.observe',side_effect=observe):
+            with self.assertRaises(g.ProviderResponseError):
+                g.submit(self.chat,P3,"Tạo ảnh",image=True)
+        self.assertEqual(self.chat.sent,[(FIRST,P1),(FIRST,P2),(FIRST,P3)])
+        self.assertFalse(self.dest.exists())
+
+    def test_auto_text_only_preserves_competing_fixed_canvas_canonical(self):
+        import fixed_canvas as fc
+        self.out.mkdir(exist_ok=True);plan=fc.FixedCanvas(self.out,(120,150))
+        doc,observe=self._automatic_p3_review_fixture()
+        owner_bytes=[]
+        def owner(_):
+            close.assert_not_called()
+            self.chat.rows[-1].update(text="",images=["one"])
+            Image.new("RGB",plan.size,"red").save(self.dest,"PNG",dpi=(300,300))
+            owner_bytes.append(self.dest.read_bytes())
+        self.wait.side_effect=owner
+        with fc.scope(plan), patch.object(g,'_text_only_source_pixels',return_value="source-pixels"), \
+             patch('saved_result.observe',side_effect=observe), \
+             patch.object(worker,'close_browser_context') as close:
+            self.assertEqual(worker.main(),1)
+        self.assertEqual(self.dest.read_bytes(),owner_bytes[0])
+        self.assertEqual(plan.raw_path(self.dest).read_bytes(),png(FULL["one"]))
+        self.assertEqual(self.chat.sent,[(FIRST,P1),(FIRST,P2),(FIRST,P3)])
+        with self.csv.open(encoding="utf-8-sig") as file:
+            self.assertEqual(list(csv.DictReader(file)),[])
+        self.wait.assert_called_once()
+
     def test_multiple_response_blocks(self):
         def after(prompt):
             if self.chat.source == FIRST and prompt == P3:
@@ -1246,28 +1405,12 @@ class Recovery(unittest.TestCase):
         self.wait.assert_called_once()
 
     def test_user_edit_after_text_only(self):
-        def after(prompt):
-            if self.chat.source == FIRST and prompt == P3:
-                self.chat.add(P3, 'I can only generate text')
-                return True
-        self.chat.after = after
-
-        def edit(_):
-            self.chat.rows[-2]['text'] = P3 + '.'
-            self.chat.rows[-1].update(text='', images=['one'])
-        self.wait.side_effect = edit
-        self.verify_batch([P1, P2, P3])
-        self.wait.assert_called_once()
+        # Editing the already submitted P3 is not the same existing result.
+        self._auto_text_only_stays_held("edited_prompt")
 
     def test_new_query_after_text_only(self):
-        def after(prompt):
-            if self.chat.source == FIRST and prompt == P3:
-                self.chat.add(P3, 'I can only generate text')
-                return True
-        self.chat.after = after
-        self.wait.side_effect = lambda _: self.chat.add(P3, '', 'one')
-        self.verify_batch([P1, P2, P3])
-        self.wait.assert_called_once()
+        # A fourth query is not the original P3 and must not be adopted.
+        self._auto_text_only_stays_held("extra_query")
 
     def test_manually_edited_prompt_before_poll(self):
         def after(prompt):
