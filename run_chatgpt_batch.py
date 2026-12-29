@@ -2176,6 +2176,15 @@ def process_one(page, image_indices, img):
         if (current[0] != key or page.url != chat or page._book_chat != chat
                 or current[3] != Path(save_path).resolve()):
             raise gemini_web.Paused("Đã lưu ảnh, chưa xác nhận được lô hoặc chat sau khi lưu. Không gửi lại.")
+    elif canvas and SERVICE == "gemini" and getattr(page, "_download_recovered", False) is True:
+        # A manual intervention can create the canonical PNG while Gemini's
+        # raw download is being held. Protect the final path atomically too,
+        # not just the raw path. Never count an unverified competing file as
+        # this worker's success if the exclusive publication fails.
+        if (not fingerprint or getattr(page, "_book_source", None) != img.name
+                or gemini_web._local_source_fingerprint(img) != fingerprint):
+            raise gemini_web.Paused("Tải ảnh • tệp nguồn đã thay đổi trước khi lưu PNG")
+        report = canvas.publish(raw, save_path, img, replace=False)
     else:
         report = canvas.publish(raw, save_path, img) if canvas else "OK"
     if (canvas.final_exists(save_path) if canvas else is_valid_image_file(save_path)):

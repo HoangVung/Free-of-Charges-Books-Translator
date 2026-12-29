@@ -288,6 +288,7 @@ def prepare_image(page, source):
             page._book_source_path = None
             page._book_saved = None
             page._direct_result = None
+            page._download_recovered = False
             page._fresh_source = None
             page._blob_document = None
             page._book_upload_proof = None
@@ -2630,6 +2631,7 @@ def _hold_download(page, reason, *, uncertain_click=False):
 def download(page, destination, src, normalize, validate):
     """Download only the full-size result of the latest Gemini image request."""
     path = Path(destination)
+    page._download_recovered = False
     chat = getattr(page, "_book_chat", None)
     live = getattr(page, "_live_result_check", None)
     direct = getattr(page, "_direct_result", None)
@@ -2798,6 +2800,9 @@ def download(page, destination, src, normalize, validate):
                 exclusive(png, path)
             else:
                 os.replace(png, path)
+            # The worker may still need to publish its fixed-canvas canonical
+            # PNG from this raw result. It must preserve any competing file.
+            page._download_recovered = recovered
     except (Error, OSError, ValueError) as exc:
         if interactive and isinstance(exc, TimeoutError) and phase in (
                 "bấm nút tải", "chờ Chrome bắt đầu tải"):

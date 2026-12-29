@@ -936,6 +936,78 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.dest.read_bytes(),saved)
         stale.click.assert_not_called()
 
+    def test_recovered_worker_protects_fixed_canvas_canonical_saved_during_continue(self):
+        import fixed_canvas as fc
+        self.out.mkdir(exist_ok=True)
+        plan=fc.FixedCanvas(self.out,(120,150))
+        _,observe=self._download_proof_fixture('one')
+        stale=MagicMock()
+        click=MagicMock(side_effect=lambda **kw:setattr(self.chat,'selected','one'))
+        calls=[]
+        def action(page,turn,target):
+            calls.append(target.get_attribute('src'))
+            if len(calls)==1:
+                page.rows[-1]['images']=['two']
+                return stale
+            return MagicMock(click=click)
+        saved=[]
+        def owner(_):
+            self.assertEqual(self.wait.call_count,1)
+            close.assert_not_called()
+            stale.click.assert_not_called()
+            self.assertFalse(self.chat.saved)
+            self.chat.rows[-1]['images']=['one']
+            Image.new('RGB',plan.size,'red').save(self.dest,'PNG',dpi=(300,300))
+            saved.append(self.dest.read_bytes())
+        self.wait.side_effect=owner
+        with fc.scope(plan), patch('saved_result.observe',side_effect=observe), \
+             patch.object(g,'_full_size_action',side_effect=action), \
+             patch.object(worker,'close_browser_context') as close:
+            result=worker.main()
+        self.assertEqual(result,1)
+        self.assertEqual(self.result.call_args.args[0]['job']['state'],'stopped')
+        self.assertIn('giữ ảnh tải gốc',self.result.call_args.args[0]['stop_reason'])
+        self.assertEqual(self.dest.read_bytes(),saved[0])
+        plan.require_final(self.dest,decode=True)
+        raw=plan.raw_path(self.dest)
+        self.assertEqual(raw.read_bytes(),png(FULL['one']))
+        click.assert_called_once()
+        stale.click.assert_not_called()
+        self.assertEqual(self.chat.saved,['one'])
+        self.assertEqual(self.chat.sent,[(FIRST,P1),(FIRST,P2),(FIRST,P3)])
+        with self.csv.open(encoding="utf-8-sig") as stream:
+            self.assertEqual(list(csv.DictReader(stream)),[]) # no worker success for owner's file
+        close.assert_called_once()
+
+    def test_recovered_worker_fixed_canvas_absent_publishes_and_next_page_normal(self):
+        import fixed_canvas as fc
+        self.out.mkdir(exist_ok=True)
+        plan=fc.FixedCanvas(self.out,(120,150))
+        _,observe=self._download_proof_fixture('one')
+        stale=MagicMock()
+        calls=[]
+        def action(page,turn,target):
+            calls.append(page.source)
+            if len(calls)==1:
+                page.rows[-1]['images']=['two']
+                return stale
+            return page.action(turn,target)
+        def owner(_):
+            self.assertEqual(self.wait.call_count,1)
+            self.chat.rows[-1]['images']=['one']
+        self.wait.side_effect=owner
+        with fc.scope(plan), patch('saved_result.observe',side_effect=observe), \
+             patch.object(g,'_full_size_action',side_effect=action), \
+             patch.object(plan,'publish',wraps=plan.publish) as publish:
+            self.assertEqual(worker.main(),0)
+            self.assertEqual([c.kwargs.get('replace',True) for c in publish.call_args_list],[False,True])
+        self.assertEqual(self.chat.saved,['one','two'])
+        self.assertEqual(self.chat.sent,[(name,prompt) for name in (FIRST,SECOND) for prompt in (P1,P2,P3)])
+        for i in (1,2):
+            plan.require_final(self.out/f'{i:05d}_{i:05d}VN.png',decode=True)
+        stale.click.assert_not_called()
+        self.wait.assert_called_once()
+
     def test_worker_does_not_close_browser_during_changed_result_hold(self):
         self.chat.evaluate_handle=MagicMock(return_value=MagicMock())
         self.chat.evaluate_handle.return_value.evaluate.return_value=True
