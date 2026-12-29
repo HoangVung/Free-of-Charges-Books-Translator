@@ -28,7 +28,8 @@
 2. Chọn một tab **Sách 1–4**, một dịch vụ (**ChatGPT** hoặc **Google Gemini**) và đăng nhập trong phiên trình duyệt do app mở. Chọn thư mục ảnh nguồn `-ZH` và đích `-V` riêng cho sách đó.
 3. Chọn số ảnh mỗi lô, bật **Tự chạy batch tiếp theo** nếu cần, **Lưu cấu hình** rồi bấm **Chạy**. Để trống **Bắt đầu từ ảnh** nếu muốn app rà toàn bộ thư mục và bỏ qua kết quả hợp lệ; chỉ nhập khi cần giới hạn điểm bắt đầu.
 4. Xem **Nhật ký xử lý**, tiến độ lô và **Cả thư mục** ở thanh bên. Một lô `10/10` không có nghĩa cả sách đã xong: đối chiếu từng ảnh nguồn với PNG tiếng Việt và `progress.csv`, kể cả trang nằm trước điểm bắt đầu.
-5. Với quy trình từ PDF nguồn đến PDF Việt, dùng [skill `dich-sach`](.agents/skills/dich-sach/SKILL.md). Vung PDF Tools là công cụ riêng để tách ảnh và ghép PDF, không phải một tab của app dịch.
+
+**Dịch trực tiếp trong Codex.** Dùng [skill `dich-sach`](.agents/skills/dich-sach/SKILL.md) với PDF hoặc bộ ảnh. Codex tự dịch sang tiếng Việt, giữ hình và công thức, dàn trang, ghép PDF có thể tìm kiếm và kiểm tra từng trang. Quy trình này không cần mở ứng dụng ngoài hay đăng nhập dịch vụ dịch.
 
 ## Tài liệu hệ thống
 
@@ -264,7 +265,9 @@ For architecture, data, operations, packaging, and the distinction between relea
 
 ## Quick Start
 
-Download the full Windows portable ZIP from [GitHub Releases](https://github.com/HoangVung/Free-of-Charges-Books-Translator/releases) or [run from source](#run-from-source). Choose **English** under **Language** in the lower-left sidebar. Then select a book tab, provider, and separate source/output folders, save, and run. Check the batch counter and the folder counter separately: a finished batch does not prove all pages are present. For PDF preparation and final assembly with the separate Vung PDF Tools app, see the [book translation skill (Vietnamese)](.agents/skills/dich-sach/SKILL.md).
+Download the full Windows portable ZIP from [GitHub Releases](https://github.com/HoangVung/Free-of-Charges-Books-Translator/releases) or [run from source](#run-from-source). Choose **English** under **Language** in the lower-left sidebar. Then select a book tab, provider, and separate source/output folders, save, and run. Check the batch counter and the folder counter separately: a finished batch does not prove all pages are present.
+
+**Translate directly in Codex.** Use the [`dich-sach` skill (Vietnamese)](.agents/skills/dich-sach/SKILL.md) with a PDF or a set of images. Codex translates the text into Vietnamese, preserves figures and formulas, typesets a searchable PDF and checks every page. This workflow requires no external app or translation service.
 
 ## Features
 
