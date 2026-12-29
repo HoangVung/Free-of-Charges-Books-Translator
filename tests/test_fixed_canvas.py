@@ -179,7 +179,7 @@ class CanvasTests(unittest.TestCase):
 
     def test_offline_worker_entrypoint_ten_items_blank_cache_and_download_in_both_workers(self):
         targets = ((stable, "stable", "chatgpt"), (stable, "stable", "gemini"),
-                   (books34, "books34", "chatgpt"))
+                   (stable, "books34", "chatgpt"))
         for run_number, (worker, variant, provider) in enumerate(targets, 1):
             with self.subTest(worker=variant, provider=provider):
                 self.result = self.root / f"result-{run_number}"
@@ -202,7 +202,7 @@ class CanvasTests(unittest.TestCase):
                     png(artifact, shape, dpi=(75 + number, 120 + number))
                     downloads.append((artifact, artifact.read_bytes()))
 
-                page = object()
+                page = SimpleNamespace()
                 context = SimpleNamespace(pages=[page])
                 overrides = dict(CFG=dict(self.cfg), SERVICE=provider, START_FROM="", BATCH_SIZE=10,
                                  RUN_MODE="main", PROFILE_DIR=str(self.root / f"profile-{run_number}"),

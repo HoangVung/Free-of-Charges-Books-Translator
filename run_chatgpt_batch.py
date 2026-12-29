@@ -833,10 +833,11 @@ def wait_upload_attached(page, timeout=90):
     if SERVICE == "gemini":
         return gemini_web.wait_attached(page, timeout)
     print("→ Chờ nhận diện ảnh tải lên trong ô nhập")
-    start = time.time()
+    deadline = time.monotonic() + timeout
     reason = "chưa thấy ảnh xem trước"
     missing_preview = False
-    while time.time() - start < timeout:
+    # Always make the final observation after its wait, including late receipt.
+    while True:
         missing_preview = False
         wait_if_cloudflare(page)
         try:
@@ -849,7 +850,10 @@ def wait_upload_attached(page, timeout=90):
             if page.is_closed():
                 raise
             reason = "trang đang tải lại"
-            sleep(1)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sleep(min(1, remaining))
             continue
 
         if state["preview_count"] > 1:
@@ -870,13 +874,25 @@ def wait_upload_attached(page, timeout=90):
         else:
             reason = "chưa thấy ảnh xem trước trong ô nhập"
             missing_preview = state["reason"] == "ready"
-        sleep(1)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        sleep(min(1, remaining))
 
     composer.diagnostic(page, DOWNLOAD_FOLDER, 'attachment',
                         'attachment_missing' if missing_preview else 'attachment_unconfirmed')
+    receipt = vars(page).get("_book3_receipt")
+    # A positive or ambiguous upload receipt rules out a blind retry.
+    if receipt is not None:
+        if receipt.awaiting_readback and not receipt.failed:
+            raise composer.AttachmentUnconfirmed("Đã lưu tệp nhưng chưa có xác nhận xử lý xong. Chưa gửi lệnh.")
+        if receipt.selected and receipt.shape.get("source_verified") is False:
+            raise composer.AttachmentUnconfirmed("Chưa xác minh được tệp đã chọn với ảnh gốc. Chưa gửi lệnh.")
+        if receipt.failed or receipt.started or receipt.pending:
+            raise composer.AttachmentUnconfirmed(f"Không xác nhận được ảnh đã tải lên vì {reason}. Chưa gửi lệnh.")
     if missing_preview:
         raise composer.MissingPreview(f"Không xác nhận được ảnh đã tải lên vì {reason}.")
-    raise TranscriptionNotConfirmedError(f"Không xác nhận được ảnh đã tải lên vì {reason}.")
+    raise composer.AttachmentUnconfirmed(f"Không xác nhận được ảnh đã tải lên vì {reason}.")
 
 
 def wait_prompt_ready(page, timeout=120):
@@ -1071,6 +1087,115 @@ def verify_prompt_sent(page, original_text, timeout=SEND_VERIFY_TIMEOUT, *,
     return False
 
 
+class SendNotReadyError(PromptSendUncertainError):
+    """No submit was performed; keep the current conversation for diagnosis."""
+
+
+def wait_send_ready(page, timeout=8):
+    deadline = time.monotonic() + timeout
+    while True:
+        check_stop_requested()
+        try:
+            if composer.send_ready(page):
+                return True
+        except Exception:
+            pass  # A composer can be replaced during hydration.
+        if time.monotonic() >= deadline:
+            return False
+        sleep(min(0.5, max(0, deadline - time.monotonic())))
+
+
+def get_send_recovery_snapshot(page):
+    """Transient content comparison only, never a provenance ID or saved text."""
+    users = page.evaluate(r"""selector => {
+        const ignored='button,[role="button"],nav,aside,form,textarea,[contenteditable],svg,script,style,[hidden],[aria-hidden="true"],.sr-only';
+        const visible=el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility==='visible';};
+        const nodes=Array.from(document.querySelectorAll(selector)).filter(el=>!el.closest(ignored)&&visible(el));
+        return nodes.filter(el=>!nodes.some(other=>other!==el&&other.contains(el))).map(el=>{
+            const parts=[],walker=document.createTreeWalker(el,NodeFilter.SHOW_TEXT);
+            let node;
+            while((node=walker.nextNode())){
+                const parent=node.parentElement;
+                if(parent&&!parent.closest(ignored)&&visible(parent)) parts.push(node.nodeValue);
+            }
+            return parts.join(' ').replace(/\s+/g,' ').trim();
+        }).filter(Boolean);
+    }""", USER_MESSAGE_SELECTOR)
+    return {'url': page.url, 'users': users,
+            'assistant': get_assistant_response_snapshot(page)['assistant']}
+
+
+def _idle_text_composer(state):
+    return (state.get('reason') == 'ready' and state.get('editor_count') == 1
+            and state.get('attachment_count') == 0
+            and state.get('uploading') is False and state.get('generating') is False
+            and state.get('upload_error') is False)
+
+
+def wait_send_recovery(page, before, timeout=30):
+    deadline = time.monotonic() + timeout
+    while True:
+        check_stop_requested()
+        if page.url != before['url']:
+            return False
+        try:
+            if (_idle_text_composer(composer.inspect(page))
+                    and get_send_recovery_snapshot(page) == before):
+                return True
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        sleep(min(0.5, max(0, deadline - time.monotonic())))
+
+
+def prepare_send_button(page, text):
+    """Recover a stuck follow-up composer once, strictly before any submit."""
+    stop_on_unusual_activity(page)
+    if composer.get_upload_quota_evidence(page):
+        raise SendNotReadyError("ChatGPT báo giới hạn tải tệp; chưa gửi prompt.")
+    if wait_send_ready(page):
+        return
+    composer.diagnostic(page, DOWNLOAD_FOLDER, 'send', 'button_not_ready')
+    try:
+        if (SERVICE != 'chatgpt' or text not in (PROMPT_DICH, PROMPT_TAO_ANH)
+                or not re.fullmatch(r'https://chatgpt\.com/c/[A-Za-z0-9-]+/?', page.url)
+                or not _idle_text_composer(composer.inspect(page))
+                or get_prompt_text(page).strip() != text.strip()):
+            raise SendNotReadyError('Nút gửi chưa sẵn sàng; không đủ điều kiện tải lại hội thoại an toàn.')
+        before = get_send_recovery_snapshot(page)
+        if not before['users'] or not before['assistant']:
+            raise SendNotReadyError('Chưa đọc được các lượt chat; không tải lại hội thoại.')
+        sleep(1)
+        if (get_send_recovery_snapshot(page) != before
+                or not _idle_text_composer(composer.inspect(page))
+                or get_prompt_text(page).strip() != text.strip()):
+            raise SendNotReadyError('Hội thoại đang thay đổi; không tải lại hoặc gửi thêm.')
+        stop_on_unusual_activity(page)
+        if composer.get_upload_quota_evidence(page):
+            raise SendNotReadyError("ChatGPT báo giới hạn tải tệp; chưa gửi prompt.")
+        print('  ↳ Nút gửi chưa sẵn sàng; tải lại đúng hội thoại một lần trước khi gửi')
+        page.reload(wait_until='domcontentloaded', timeout=45000)
+        if not wait_send_recovery(page, before):
+            raise SendNotReadyError('Hội thoại sau tải lại chưa khớp hoặc composer chưa sẵn sàng; không gửi.')
+        stop_on_unusual_activity(page)
+        if composer.get_upload_quota_evidence(page):
+            raise SendNotReadyError("ChatGPT báo giới hạn tải tệp; chưa gửi prompt.")
+        safe_click_prompt(page, timeout=15)
+        clear_prompt_box(page)
+        fill_prompt_box(page, text)
+        if get_prompt_text(page).strip() != text.strip() or not wait_send_ready(page):
+            raise SendNotReadyError('Nút gửi vẫn chưa sẵn sàng sau một lần phục hồi; không gửi bằng Enter.')
+        if get_send_recovery_snapshot(page) != before:
+            raise SendNotReadyError('Hội thoại thay đổi trong lúc phục hồi; không gửi thêm.')
+        print('  ✓ Đã khôi phục nút gửi trong cùng hội thoại')
+    except Exception as exc:
+        composer.diagnostic(page, DOWNLOAD_FOLDER, 'send', 'recovery_stopped')
+        if isinstance(exc, (SendNotReadyError, WorkerStopRequested, QuotaExhaustedError)):
+            raise
+        raise SendNotReadyError('Không phục hồi được ô gửi an toàn; chưa gửi prompt.') from exc
+
+
 def send_prompt(page, text, max_send_attempts=4, *, image_baseline=None):
     """
     Gửi prompt bản chống treo.
@@ -1114,6 +1239,9 @@ def send_prompt(page, text, max_send_attempts=4, *, image_baseline=None):
                 if typed is None or text not in typed:
                     raise RuntimeError("Không xác nhận được nội dung trong ô nhập prompt")
 
+            # ChatGPT: use the owned, ready send control. Gemini retains its own path.
+            if SERVICE == "chatgpt":
+                prepare_send_button(page, text)
             print("  ↳ Đang tìm nút gửi")
             if text in (PROMPT_DICH, PROMPT_TAO_ANH) and SERVICE == "chatgpt" and os.environ.get("BATCH_PROVENANCE_EVENTS") == "1":
                 try:
@@ -1134,10 +1262,12 @@ def send_prompt(page, text, max_send_attempts=4, *, image_baseline=None):
             try:
                 if click_send_button(page):
                     print("  ↳ Đã bấm nút gửi")
+                elif SERVICE == "chatgpt":
+                    raise SendNotReadyError("Nút gửi vừa thay đổi; chưa gửi bằng Enter.")
                 else:
                     print("  ↳ Không thấy nút gửi rõ ràng, thử Enter một lần")
                     get_prompt_locator(page).press("Enter", timeout=4000)
-            except QuotaExhaustedError:
+            except (QuotaExhaustedError, SendNotReadyError):
                 raise
             except Exception as exc:
                 print(f"⚠ Thao tác gửi chưa rõ kết quả, đang kiểm tra: {exc}")
@@ -1157,7 +1287,7 @@ def send_prompt(page, text, max_send_attempts=4, *, image_baseline=None):
 
             raise RuntimeError("Không xác minh được thao tác gửi.")
 
-        except QuotaExhaustedError:
+        except (QuotaExhaustedError, SendNotReadyError, composer.AttachmentUnconfirmed, WorkerStopRequested):
             raise
         except Exception as e:
             if action_attempted:

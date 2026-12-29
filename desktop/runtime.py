@@ -358,12 +358,10 @@ def build_process_launch(
     validate_profiles(settings)
     settings["profile_dir"] = profile
 
-    variant = "books34" if session_id in {"book-3", "book-4"} and service == "chatgpt" else "stable"
+    # Slot IDs isolate configuration/checkpoints, not translation behavior.
     env = dict(environ or os.environ)
     env["BATCH_BOOK_ID"] = session_id
     env.pop("BATCH_TRANSLATOR_WORKER_VARIANT", None)
-    if variant == "books34":
-        env["BATCH_TRANSLATOR_WORKER_VARIANT"] = variant
     # Never inherit a snapshot belonging to the process that launched this UI.
     env.pop("BATCH_TRANSLATOR_SETTINGS_FILE", None)
     if settings_file is not None:
@@ -390,7 +388,7 @@ def build_process_launch(
         dll_dirs = [app_dir, python_dir, python_dir / "DLLs"]
         env["PATH"] = os.pathsep.join([str(path) for path in dll_dirs if path.exists()] + [env.get("PATH", "")])
 
-    script = "run_chatgpt_batch_books34.py" if variant == "books34" else "run_chatgpt_batch.py"
+    script = "run_chatgpt_batch.py"
     command = [executable, "--worker"] if frozen else [executable, "-u", str(app_dir / script)]
     creationflags = subprocess_creationflags(os_name)
     return ProcessLaunch(command, str(app_dir), env, creationflags)

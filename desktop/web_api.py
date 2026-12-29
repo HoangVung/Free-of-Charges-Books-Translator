@@ -635,8 +635,7 @@ class WebApi:
                 raise ValueError("batch_size must be a positive integer") from exc
         if mode == "main" and self.settings.get("auto_next_enabled"):
             DesktopController.parse_auto_next_delay(str(self.settings.get("auto_next_delay_minutes", "")))
-        script_name = ("run_chatgpt_batch_books34.py" if self.session_id in {"book-3", "book-4"}
-                       and self.settings.get("service") == "chatgpt" else "run_chatgpt_batch.py")
+        script_name = "run_chatgpt_batch.py"
         script = self.app_dir / script_name
         if not getattr(sys, "frozen", False) and not script.is_file():
             raise FileNotFoundError(f"worker not found: {script}")

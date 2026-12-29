@@ -10,7 +10,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-import run_chatgpt_batch_books34 as worker
+import run_chatgpt_batch as worker
 
 
 class SendRecoveryTests(unittest.TestCase):
@@ -38,6 +38,7 @@ class SendRecoveryTests(unittest.TestCase):
         self.patch(worker, "wait_if_cloudflare", Mock())
         self.patch(worker, "print", Mock())
         self.patch(worker.composer, "diagnostic", Mock())
+        self.patch(worker.composer, "get_upload_quota_evidence", Mock(return_value=""))
         self.inspect = self.patch(worker.composer, "inspect", Mock(
             side_effect=lambda page: dict(self.state)))
         self.send_ready = self.patch(worker.composer, "send_ready", Mock(
@@ -296,11 +297,12 @@ class SendRecoveryTests(unittest.TestCase):
 
     def test_uncertain_click_after_recovery_never_reloads_again(self):
         self.click.side_effect = PlaywrightTimeoutError("Timeout after click delivery")
+        self.verify.return_value = False
         with self.assertRaises(worker.PromptSendUncertainError):
             worker.send_prompt(self.page, worker.PROMPT_DICH, max_send_attempts=4)
         self.page.reload.assert_called_once()
         self.click.assert_called_once_with(self.page)
-        self.verify.assert_not_called()
+        self.verify.assert_called_once()
         self.editor.press.assert_not_called()
 
     def assert_resend_failure_propagates(self, error):
@@ -350,11 +352,12 @@ class SendRecoveryTests(unittest.TestCase):
         self.send_ready.side_effect = None
         self.send_ready.return_value = True
         self.click.side_effect = PlaywrightTimeoutError("Timeout after click delivery")
+        self.verify.return_value = False
         with self.assertRaises(worker.PromptSendUncertainError):
             worker.send_prompt(self.page, worker.PROMPT_DICH, max_send_attempts=4)
         self.click.assert_called_once_with(self.page)
         self.page.reload.assert_not_called()
-        self.verify.assert_not_called()
+        self.verify.assert_called_once()
         self.editor.press.assert_not_called()
 
     def test_verify_false_is_terminal_without_second_click_or_reload(self):
