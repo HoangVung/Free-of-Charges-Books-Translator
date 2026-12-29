@@ -285,6 +285,7 @@ def prepare_image(page, source):
             page._live_result_receipt = None
             page._live_upload_fingerprint = None
             page._book_proof_path = None
+            page._book_source_path = None
             page._book_saved = None
             page._direct_result = None
             page._fresh_source = None
@@ -332,6 +333,7 @@ def prepare_image(page, source):
             print("Gemini | source upload proof: " + json.dumps({"status": reason, "verified": bool(proof)}, ensure_ascii=True), flush=True)
             # Commit only the snapshot taken BEFORE upload, never a reread.
             page._live_upload_fingerprint = local
+            page._book_source_path = Path(source) if local else None
             return
         except QuotaExhausted:
             raise
@@ -2544,43 +2546,137 @@ def _full_size_action(page, turn, target):
     return action
 
 
+class DownloadIdentityChanged(Paused):
+    """The current result cannot be associated with the original download."""
+
+
+def _capture_download_proof(page, src):
+    """One pre-hover in-memory proof; never mint a new baseline after ambiguity."""
+    import saved_result
+    import sys
+    provider = sys.modules[__name__]
+    source = getattr(page, "_book_source", None)
+    path = getattr(page, "_book_source_path", None)
+    fingerprint = getattr(page, "_live_upload_fingerprint", None)
+    chat = getattr(page, "_book_chat", None)
+    direct = getattr(page, "_direct_result", None)
+    attestation = getattr(page, "_book_manual_source_attestation", None)
+    document = None
+    keep = False
+    try:
+        if (not source or not path or not fingerprint or not chat or page.url != chat
+                or Path(path).name != source or _local_source_fingerprint(path) != fingerprint):
+            return None
+        document = page.evaluate_handle("() => document")
+        evidence, identity, media = saved_result.observe(provider, page, chat, None, None)
+        if media != src or not document.evaluate("d=>d===document"):
+            return None
+
+        def recheck():
+            guard(page, "Tải ảnh")
+            try:
+                if (page.url != chat or page._book_chat != chat or page._book_source != source
+                        or getattr(page, "_direct_result", None) != direct
+                        or getattr(page, "_book_manual_source_attestation", None) != attestation
+                        or getattr(page, "_book_source_path", None) != path
+                        or getattr(page, "_live_upload_fingerprint", None) != fingerprint
+                        or _local_source_fingerprint(path) != fingerprint
+                        or not document.evaluate("d=>d===document")):
+                    return None
+                observed, current_identity, current_media = saved_result.observe(
+                    provider, page, chat, None, None)
+                if (observed == evidence and current_identity == identity
+                        and document.evaluate("d=>d===document") and page.url == chat
+                        and _local_source_fingerprint(path) == fingerprint):
+                    return current_media
+            except (Error, OSError, ValueError, AttributeError, TypeError, KeyError):
+                pass
+            return None
+
+        keep = True
+        return recheck, document
+    except (Error, OSError, ValueError, AttributeError, TypeError, KeyError):
+        return None
+    finally:
+        if document is not None and not keep:
+            try:
+                document.dispose()
+            except Error:
+                pass
+
+
+def _hold_download(page, reason, *, uncertain_click=False):
+    """Keep the owning worker/browser alive; Continue only permits re-observation."""
+    print("Gemini | live download diagnostic: " + reason, flush=True)
+    try:
+        page.bring_to_front()
+    except Error:
+        pass
+    print("\nMANUAL_ACTION_REQUIRED", flush=True)
+    if uncertain_click:
+        print("Gemini • Chưa xác nhận Chrome đã tải ảnh. Giữ nguyên chat; không bấm tải lại tự động. "
+              "Kiểm tra tệp đã tải hoặc lưu ảnh gốc thủ công rồi bấm Dừng. "
+              "Tiếp tục chỉ kiểm tra phiên hiện tại.", flush=True)
+    else:
+        print("Gemini • Kết quả tải ảnh chưa được xác minh. Giữ nguyên chat. "
+              "Tiếp tục chỉ kiểm tra lại đúng ảnh và nguồn; không gửi lại lệnh. "
+              "Có thể lưu ảnh gốc thủ công rồi bấm Dừng.", flush=True)
+    try:
+        wait_for_continue("Chờ kiểm tra ảnh hiện tại... ")
+    except EOFError as exc:
+        raise Paused("Tải ảnh • mất kết nối với ứng dụng") from exc
+
+
 def download(page, destination, src, normalize, validate):
     """Download only the full-size result of the latest Gemini image request."""
     path = Path(destination)
     chat = getattr(page, "_book_chat", None)
     live = getattr(page, "_live_result_check", None)
     direct = getattr(page, "_direct_result", None)
+    original_src = src
+    interactive = bool(os.environ.get(STOP_FILE_ENV) and getattr(page, "_automatic_batch", False)
+                       and chat and getattr(page, "_book_source", None))
+    proof = None
+    capture_attempted = False
+    recovered = False
 
     def check_chat():
         if live:
             live()
         guard(page, "Tải ảnh")
         if chat and page.url != chat:
-            raise Paused("Tải ảnh • đã đổi chat")
+            raise DownloadIdentityChanged("Tải ảnh • đã đổi chat")
+        if recovered and (not proof or proof[0]() != src):
+            raise DownloadIdentityChanged("Tải ảnh • chưa chứng minh ảnh hiện tại là kết quả ban đầu")
         if direct:
-            if direct != (page.url, src):
-                raise Paused("Tải ảnh • chat hoặc ảnh đã đổi")
+            if direct != (page.url, original_src) or getattr(page, "_direct_result", None) != direct:
+                raise DownloadIdentityChanged("Tải ảnh • chat hoặc ảnh đã đổi")
             return
         saved = getattr(page, "_book_saved", None)
         if getattr(page, "_book_source", None) and not saved:
-            raise Paused("Tải ảnh • chưa xác minh ảnh đã lưu trong đúng chat")
+            raise DownloadIdentityChanged("Tải ảnh • chưa xác minh ảnh đã lưu trong đúng chat")
         if saved and (not page.locator(QUERY).count() or _query_identity(page.locator(QUERY), page=page) != saved
                       or page.locator(BUSY).count() or not _history(page)
                       or _result_candidates(page) != [src]):
-            raise Paused("Tải ảnh • ảnh nguồn hoặc lệnh đã thay đổi")
+            raise DownloadIdentityChanged("Tải ảnh • ảnh nguồn hoặc lệnh đã thay đổi")
 
-    check_chat()
-    responses = latest_responses(page)
-    matching = [block for block in responses.all() if src in candidates(block)]
-    if len(matching) != 1 or set(candidates(responses)) != {src}:
-        raise Paused("Tải ảnh • không còn xác định được đúng ảnh")
-    turn = matching[0]
-    imgs = turn.locator("img:visible")
-    index = imgs.evaluate_all("(imgs, src) => imgs.findIndex(i => (i.currentSrc || i.src) === src)", src)
-    if index < 0:
-        raise Paused("Tải ảnh • ảnh đã thay đổi")
-    phase = "định vị nút tải"
-    try:
+    def locate_action():
+        nonlocal proof, capture_attempted
+        check_chat()
+        responses = latest_responses(page)
+        matching = [block for block in responses.all() if src in candidates(block)]
+        if len(matching) != 1 or set(candidates(responses)) != {src}:
+            raise DownloadIdentityChanged("Tải ảnh • không còn xác định được đúng ảnh")
+        turn = matching[0]
+        imgs = turn.locator("img:visible")
+        index = imgs.evaluate_all("(imgs, src) => imgs.findIndex(i => (i.currentSrc || i.src) === src)", src)
+        if index < 0:
+            raise DownloadIdentityChanged("Tải ảnh • ảnh đã thay đổi")
+        if interactive and not capture_attempted:
+            capture_attempted = True
+            # Existing live attestation already pins nodes and cannot be renewed.
+            if not live:
+                proof = _capture_download_proof(page, src)
         target = imgs.nth(index)
         try:
             deadline = time.monotonic() + 30
@@ -2618,7 +2714,7 @@ def download(page, destination, src, normalize, validate):
                 raise Paused("Tải ảnh • mất kết nối với ứng dụng") from exc
             check_stop_requested()
             if page.url != original_chat or set(candidates(latest_responses(page))) != {src}:
-                raise Paused("Tải ảnh • đã rời cuộc trò chuyện hoặc ảnh đã thay đổi")
+                raise DownloadIdentityChanged("Tải ảnh • đã rời cuộc trò chuyện hoặc ảnh đã thay đổi")
             while True:
                 check_chat()
                 try:
@@ -2635,8 +2731,43 @@ def download(page, destination, src, normalize, validate):
                         raise
         # Do not click a stale turn after menu/hover or re-submit anything.
         check_chat()
-        if target.evaluate("(img) => img.currentSrc || img.src", timeout=DOWNLOAD_CLICK_TIMEOUT) != src or set(candidates(latest_responses(page))) != {src}:
-            raise Paused("Tải ảnh • kết quả đã đổi, không bấm tải")
+        try:
+            same_target = target.evaluate("(img) => img.currentSrc || img.src",
+                                          timeout=DOWNLOAD_CLICK_TIMEOUT) == src
+            same_candidates = set(candidates(latest_responses(page))) == {src}
+        except Error as exc:
+            if not interactive or page.is_closed():
+                raise
+            raise DownloadIdentityChanged("Tải ảnh • kết quả chưa xác minh, không bấm tải") from exc
+        if not same_target or not same_candidates:
+            raise DownloadIdentityChanged("Tải ảnh • kết quả đã đổi, không bấm tải")
+        return action
+
+    def wait_recheck(reason, *, allow_changed_uri):
+        nonlocal src, recovered, capture_attempted
+        capture_attempted = True
+        while True:
+            _hold_download(page, reason)
+            check_stop_requested()
+            guard(page, "Tải ảnh")
+            # A missing/tainted original pixel proof cannot be created after
+            # the change. No automatic adoption of another image or chat.
+            candidate = proof[0]() if proof else None
+            if candidate and (candidate == src or (direct and allow_changed_uri)):
+                src = candidate
+                recovered = True
+                return
+
+    phase = "định vị nút tải"
+    try:
+        while True:
+            try:
+                action = locate_action()
+                break
+            except (DownloadIdentityChanged, DownloadControlMissing):
+                if not interactive:
+                    raise
+                wait_recheck("result_or_action_unverified", allow_changed_uri=True)
         with tempfile.TemporaryDirectory(dir=path.parent) as folder:
             raw, png = Path(folder) / "raw", Path(folder) / "verified.png"
             with page.expect_download(timeout=DOWNLOAD_EVENT_TIMEOUT) as event:
@@ -2648,12 +2779,38 @@ def download(page, destination, src, normalize, validate):
             png.write_bytes(normalize(raw.read_bytes()))
             if not validate(png):
                 raise ValueError("PNG không hợp lệ")
-            check_chat()
-            if live:
+            while True:
+                try:
+                    check_chat()
+                    if interactive and (set(candidates(latest_responses(page))) != {src}
+                                        or (proof and proof[0]() != src)):
+                        raise DownloadIdentityChanged("Tải ảnh • kết quả đổi sau khi bấm tải")
+                    break
+                except DownloadIdentityChanged:
+                    if not interactive:
+                        raise
+                    # The file is staged, so never re-click the download action.
+                    wait_recheck("downloaded_result_unverified", allow_changed_uri=False)
+            if live or recovered:
+                # A human may have saved the file while the worker was held.
+                # Recovery must never overwrite that competing output.
                 from receipt_store import exclusive
                 exclusive(png, path)
             else:
                 os.replace(png, path)
     except (Error, OSError, ValueError) as exc:
+        if interactive and isinstance(exc, TimeoutError) and phase in (
+                "bấm nút tải", "chờ Chrome bắt đầu tải"):
+            # Dispatch may have succeeded. An absent download receipt never
+            # authorizes a second click or a publish; keep the browser open.
+            while True:
+                _hold_download(page, "download_event_unconfirmed", uncertain_click=True)
+                guard(page, "Tải ảnh")
         raise Paused(f"Tải ảnh • lỗi ở bước {phase} ({type(exc).__name__}); giữ nguyên tệp cũ") from exc
+    finally:
+        if proof:
+            try:
+                proof[1].dispose()
+            except Error:
+                pass
     return True
