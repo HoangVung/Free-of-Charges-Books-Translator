@@ -29,7 +29,7 @@ import fixed_canvas
 import gemini_web
 from batch_delays import pause_between_steps
 from worker_control import (
-    WorkerStopRequested, check_stop_requested, cooperative_sleep, wait_for_continue,
+    WorkerStopRequested, check_stop_requested, cooperative_sleep, wait_for_continue, STOP_FILE_ENV,
 )
 
 try:
@@ -2233,6 +2233,7 @@ def reopen_gemini_after_tab_crash(playwright, context, profile_dir, chat_url):
 
 
 def main():
+    import previous_missing
     if RUN_MODE == "download_only":
         return _download_only()
     if RUN_MODE == "login":
@@ -2268,13 +2269,41 @@ def main():
         "name": "Google Gemini" if SERVICE == "gemini" else "ChatGPT",
         "profile_dir": PROFILE_DIR,
     }
+    legacy_context = {"service": SERVICE, "book": os.environ.get("BATCH_BOOK_ID", "local"),
+                      "account": current_account,
+                      "prompt_version": {"copy": PROMPT_CHEP_LAI, "translate": PROMPT_DICH,
+                                         "generate": PROMPT_TAO_ANH}}
+    abandon_context = {**legacy_context, "launch_profile": PROFILE_DIR, "prompt_version": {**legacy_context["prompt_version"],
+        "generate": gemini_web.IMAGE_PROMPT if SERVICE == "gemini" else PROMPT_TAO_ANH}}
+    proof = abandoned_hash = None
     try:
-        proof = check_previous_submit(
-            checkpoint_path(), all_images, images, RUN_MODE, output_file_exists,
-            legacy_context={"service": SERVICE, "book": os.environ.get("BATCH_BOOK_ID", "local"),
-                            "account": current_account,
-                            "prompt_version": {"copy": PROMPT_CHEP_LAI, "translate": PROMPT_DICH,
-                                               "generate": PROMPT_TAO_ANH}})
+        previous_missing.guard_missing_ledger(checkpoint_path(), all_images, images, output_file_exists, abandon_context, mode=RUN_MODE)
+        try:
+            proof = check_previous_submit(checkpoint_path(), all_images, images, RUN_MODE,
+                                          output_file_exists, legacy_context=legacy_context)
+        except PreviousSubmitUnconfirmed as exc:
+            proposed = None
+            if (os.environ.get(previous_missing.EXPLICIT_START_ENV) == "1"
+                    and os.environ.get(STOP_FILE_ENV) and START_FROM and batch
+                    and len(previous_missing.find_start_matches(all_images, START_FROM)) == 1):
+                proposed = previous_missing.proposal(checkpoint_path(), all_images, images, RUN_MODE,
+                                                       output_file_exists, abandon_context)
+            if not proposed or proposed["old"]["name"] != exc.image or batch[0].name != proposed["next"]["name"]:
+                raise
+            challenge = previous_missing.request(proposed)
+            print(previous_missing.OFFER_PREFIX+json.dumps(challenge,ensure_ascii=False),flush=True)
+            print(f"⚠ {challenge['old']}: chỉ xác nhận ghi thiếu và chạy từ {challenge['next']}. Không gửi lại ảnh cũ.",flush=True)
+            try:
+                answer = wait_for_continue("Chờ xác nhận ghi thiếu riêng trên app... ")
+            except EOFError:
+                raise exc
+            check_stop_requested()
+            try:
+                abandoned_hash = previous_missing.commit(checkpoint_path(),all_images,images,RUN_MODE,
+                    output_file_exists,abandon_context,proposed,challenge,answer)
+            except (OSError,ValueError,TypeError,KeyError):
+                raise exc
+            print(f"✓ Đã ghi thiếu {challenge['old']}, lưu bằng chứng; bắt đầu từ {challenge['next']}.",flush=True)
     except PreviousSubmitUnconfirmed as exc:
         print(f"⚠ {exc} Không tự gửi lại; giữ nguyên checkpoint.")
         batch_result.update(stop_reason=str(exc), waiting_image=exc.image)
@@ -2308,6 +2337,13 @@ def main():
     if not batch:
         return finish_batch_result(batch_result, images)
 
+    if abandoned_hash:
+        check_stop_requested()
+        if (previous_missing._digest(checkpoint_path().read_bytes()) != abandoned_hash
+                or previous_missing.proposal(checkpoint_path(),all_images,images,RUN_MODE,output_file_exists,abandon_context)!=proposed
+                or get_next_batch(images,get_job_state(images))!=batch):
+            batch_result.update(stop_reason="Checkpoint đã đổi sau khi xác nhận ghi thiếu; dừng an toàn.")
+            return finish_batch_result(batch_result, images)
     write_job_checkpoint(
         job_id=job_id,
         mode=RUN_MODE,
@@ -2414,7 +2450,7 @@ def main():
                                 account_states=account_states,
                             )
 
-                            if (SERVICE == "chatgpt" and workspace_guard.pinned(CFG)) or not parse_bool(CFG.get("auto_account_fallback_enabled", True)):
+                            if abandoned_hash or (SERVICE == "chatgpt" and workspace_guard.pinned(CFG)) or not parse_bool(CFG.get("auto_account_fallback_enabled", True)):
                                 batch_result["waiting_quota"] = True
                                 batch_result["waiting_reason"] = "Tự chuyển tài khoản đang tắt"
                                 batch_result["waiting_image"] = img.name

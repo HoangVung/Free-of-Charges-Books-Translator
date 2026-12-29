@@ -19,6 +19,7 @@ from pathlib import Path
 
 from batch_delays import DELAY_PREFIX
 from worker_control import STOP_FILE_ENV
+from previous_missing import OFFER_PREFIX, CONFIRM_PREFIX, EXPLICIT_START_ENV, valid_request
 from profile_identity import IDENTITY_PROMPT
 
 BATCH_RESULT_PREFIX = "__BATCH_RESULT__="
@@ -49,6 +50,7 @@ class DesktopState:
     progress_done: int = 0
     progress_total: int = 0
     manual_action_required: bool = False
+    previous_missing_offer: dict[str, Any] | None = None
     current_run_mode: str | None = None
     current_run_intervened: bool = False
     current_batch_result: dict[str, Any] | None = None
@@ -131,6 +133,8 @@ class DesktopController:
         stop_file = Path(tempfile.gettempdir()) / f"batch-translator-stop-{uuid.uuid4().hex}"
         env = dict(launch.env)
         env[STOP_FILE_ENV] = str(stop_file)
+        env[EXPLICIT_START_ENV] = "1" if mode=="main" and not auto_started else "0"
+        self._explicit_start = env[EXPLICIT_START_ENV] == "1"
         process = self._popen_factory(
             launch.command,
             cwd=launch.cwd,
@@ -151,6 +155,7 @@ class DesktopController:
         self.state.progress_done = 0
         self.state.progress_total = 0
         self.state.manual_action_required = False
+        self.state.previous_missing_offer = None
         self.state.current_run_mode = mode
         self.state.current_run_intervened = False
         self.state.current_batch_result = None
@@ -231,6 +236,20 @@ class DesktopController:
         self._emit("log_cleared")
 
     def handle_worker_output(self, text: str) -> None:
+        if text.startswith(OFFER_PREFIX):
+            try:
+                offer=json.loads(text[len(OFFER_PREFIX):].strip())
+                if (self.is_running() and getattr(self,"_explicit_start",False)
+                        and self.state.current_run_mode=="main" and valid_request(offer)
+                        and self.state.previous_missing_offer is None):
+                    self.state.previous_missing_offer=offer
+                    self.state.manual_action_required=True
+                    self._emit("manual_action_required", previous_missing=True)
+                    return
+            except (ValueError,TypeError):
+                pass
+            # Invalid private protocol never becomes an ordinary Continue.
+            return
         if text.startswith(DELAY_PREFIX):
             value = text[len(DELAY_PREFIX):].strip()
             if value.isascii() and value.isdigit() and len(value) <= 5:
@@ -306,8 +325,27 @@ class DesktopController:
             self.state.current_run_intervened = True
         self.cancel_auto_next()
 
+    def confirm_previous_missing(self, token):
+        """Only called after a native affirmative confirmation, never generic ENTER."""
+        with self._lock:
+            offer=self.state.previous_missing_offer
+            if (not self.is_running() or not offer or offer["token"]!=token
+                    or self.state.current_run_mode!="main" or self.state.current_run_intervened
+                    or not getattr(self,"_explicit_start",False)):
+                return False
+            try:
+                self.process.stdin.write(CONFIRM_PREFIX+token+"\n")
+                self.process.stdin.flush()
+            except Exception as exc:
+                self._emit("continue_error",error=exc)
+                return False
+            self.state.previous_missing_offer=None
+            self.state.manual_action_required=False
+            self._emit("continue_sent")
+            return True
+
     def send_continue(self) -> bool:
-        if not self.is_running():
+        if self.state.previous_missing_offer is not None or not self.is_running():
             return False
         try:
             self.process.stdin.write("\n")
@@ -344,6 +382,7 @@ class DesktopController:
         with self._lock:
             if self.process is process:
                 self.state.manual_action_required = False
+                self.state.previous_missing_offer = None
                 self._emit("stopped")
         return True
 
@@ -522,6 +561,7 @@ class DesktopController:
         self.process = None
         self.state.running = False
         self.state.manual_action_required = False
+        self.state.previous_missing_offer = None
         self._emit("process_completed", exit_code=exit_code)
 
         if self.state.current_run_mode == "login":
