@@ -16,7 +16,7 @@ from PIL import Image
 from blank_source import BLANK_SOURCE_SAVED, TRANSCRIPTION_PROMPT, save_blank_source_as_png
 from playwright.sync_api import sync_playwright, Error as PlaywrightError
 from progress_utils import (
-    FAILED_STATUSES, PromptSendUncertainError, check_previous_submit,
+    FAILED_STATUSES, PromptSendUncertainError, PreviousSubmitUnconfirmed, check_previous_submit,
     find_start_matches, get_output_name, match_start_file, parse_source_numbers,
     read_latest_progress, reconcile, select_sources, submit_once,
 )
@@ -2141,11 +2141,8 @@ def process_one(page, image_indices, img):
         gemini_web.prepare_image(page, img)
         translated = run_dich_step(page)
     else:
-        try:
-            translated = composer.prepare_and_translate(
-                page, img, reset_chat, upload_image, wait_upload_attached, run_dich_step, PROMPT_CHEP_LAI)
-        except composer.MissingPreview as exc:
-            raise TranscriptionNotConfirmedError(str(exc)) from exc
+        translated = composer.prepare_and_translate(
+            page, img, reset_chat, upload_image, wait_upload_attached, run_dich_step, PROMPT_CHEP_LAI)
 
     if not translated:
         raise PromptSendUncertainError("Hết thời gian chờ phản hồi ở bước Dịch.")
@@ -2242,7 +2239,6 @@ def main():
     images = apply_start_from(all_images, require_single_match=(RUN_MODE == "force"))
     image_indices = {img: index + 1 for index, img in enumerate(all_images)}
 
-    check_previous_submit(checkpoint_path(), all_images, images, RUN_MODE, output_file_exists)
     initial_job = get_job_state(images)
     batch = get_next_batch(images, initial_job)
     batch_result = {
@@ -2263,6 +2259,20 @@ def main():
         "name": "Google Gemini" if SERVICE == "gemini" else "ChatGPT",
         "profile_dir": PROFILE_DIR,
     }
+    try:
+        proof = check_previous_submit(
+            checkpoint_path(), all_images, images, RUN_MODE, output_file_exists,
+            legacy_context={"service": SERVICE, "book": os.environ.get("BATCH_BOOK_ID", "local"),
+                            "account": current_account,
+                            "prompt_version": {"copy": PROMPT_CHEP_LAI, "translate": PROMPT_DICH,
+                                               "generate": PROMPT_TAO_ANH}})
+    except PreviousSubmitUnconfirmed as exc:
+        print(f"⚠ {exc} Không tự gửi lại; giữ nguyên checkpoint.")
+        batch_result.update(stop_reason=str(exc), waiting_image=exc.image)
+        return finish_batch_result(batch_result, images)
+    if proof:
+        print(f"✓ Đã đối chiếu dấu vết cũ trước khi gửi ({proof}); giữ bản sao checkpoint. "
+              "Chỉ gửi sau khi ảnh tải lên được xác nhận ở lần chạy mới.")
     job_id = f"{datetime.now().strftime('%Y%m%dT%H%M%S')}-{os.getpid()}"
     account_states = {
         account["id"]: {"name": account["name"], "state": "available"}
