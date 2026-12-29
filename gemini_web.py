@@ -673,7 +673,10 @@ def _log_refusal_response(stage, text, reason="provider_response_error", *, obse
     except (OSError, UnicodeError, ValueError):
         print("Gemini | Khong luu duoc bang chung chan doan rieng.", flush=True)
     # Do not expose the original response, label or private evidence path in UI.
-    print(f"Gemini | {stage} | L\u1ed7i ph\u1ea3n h\u1ed3i Gemini \u2013 c\u1ea7n ki\u1ec3m tra", flush=True)
+    if reason == "Gemini hết thời gian chờ ảnh":
+        print(f"Gemini | {stage} | Hết thời gian chờ ảnh – cần kiểm tra", flush=True)
+    else:
+        print(f"Gemini | {stage} | L\u1ed7i ph\u1ea3n h\u1ed3i Gemini \u2013 c\u1ea7n ki\u1ec3m tra", flush=True)
     return folder
 
 
@@ -756,10 +759,11 @@ def _text_only_source_pixels(page):
     return saved_result.pixels(source.first)
 
 
-def _automatic_text_only_review(page, turn, text, prior_history, old):
+def _automatic_text_only_review(page, turn, text, prior_history, old, *, timeout_anchor=None):
     """Observe only the original, already sent P3. Never click or submit."""
     stage = "Tạo ảnh"
-    reason = "Gemini chỉ trả văn bản"
+    timeout_review = timeout_anchor is not None
+    reason = "Gemini hết thời gian chờ ảnh" if timeout_review else "Gemini chỉ trả văn bản"
     folder = _log_refusal_response(stage, text, reason, observe_existing=True)
     try:
         if folder is not None:
@@ -810,12 +814,18 @@ def _automatic_text_only_review(page, turn, text, prior_history, old):
     try:
         try:
             document = page.evaluate_handle("() => document")
-            before = current_history()
-            if before and document.evaluate("d=>d===document"):
-                initial_queries = tuple(before[1])
-                original_pixels = _text_only_source_pixels(page)
-                eligible = bool(original_pixels and current_history() == before
-                                and document.evaluate("d=>d===document"))
+            if timeout_review:
+                checked_guard()
+                initial_queries = _timeout_sent_identity(page, prior_history, timeout_anchor)
+                original_pixels = timeout_anchor.get("pixels")
+                eligible = bool(initial_queries and original_pixels and document.evaluate("d=>d===document"))
+            else:
+                before = current_history()
+                if before and document.evaluate("d=>d===document"):
+                    initial_queries = tuple(before[1])
+                    original_pixels = _text_only_source_pixels(page)
+                    eligible = bool(original_pixels and current_history() == before
+                                    and document.evaluate("d=>d===document"))
         except (Error, OSError, ValueError, AttributeError, TypeError, KeyError):
             eligible = False
         while True:
@@ -824,7 +834,8 @@ def _automatic_text_only_review(page, turn, text, prior_history, old):
             except Error:
                 pass
             print("\nMANUAL_ACTION_REQUIRED", flush=True)
-            print("Gemini • Tạo ảnh • Chỉ nhận văn bản, chưa có ảnh. Giữ nguyên chat. "
+            print(("Gemini • Tạo ảnh • Hết thời gian chờ ảnh. Giữ nguyên chat. " if timeout_review else
+                   "Gemini • Tạo ảnh • Chỉ nhận văn bản, chưa có ảnh. Giữ nguyên chat. ") +
                   "Tiếp tục chỉ kiểm tra ảnh đã xuất hiện; không gửi thêm lệnh. Bấm Dừng để kết thúc.",
                   flush=True)
             if not eligible:
@@ -840,7 +851,8 @@ def _automatic_text_only_review(page, turn, text, prior_history, old):
             try:
                 current = current_history()
                 if (not current or not document.evaluate("d=>d===document")
-                        or _text_only_source_pixels(page) != original_pixels):
+                        or _text_only_source_pixels(page) != original_pixels
+                        or (timeout_review and _timeout_sent_identity(page, prior_history, timeout_anchor) != initial_queries)):
                     continue
                 urls = _result_candidates(page)
                 if len(urls) != 1 or urls[0] in old:
@@ -868,7 +880,8 @@ def _automatic_text_only_review(page, turn, text, prior_history, old):
                 try:
                     if (_text_only_source_pixels(page) != original_pixels
                             or not document.evaluate("d=>d===document")
-                            or current_history() != current or download_proof[0]() != src):
+                            or current_history() != current or download_proof[0]() != src
+                            or (timeout_review and _timeout_sent_identity(page, prior_history, timeout_anchor) != initial_queries)):
                         continue
                     page._text_review_download_proof = download_proof
                     accepted = True
@@ -889,6 +902,77 @@ def _automatic_text_only_review(page, turn, text, prior_history, old):
                 document.dispose()
             except Error:
                 pass
+
+
+def _timeout_capture_anchor(page, prior_history, anchor):
+    """Pin the original two completed turns and local/source pixels before the one P3 dispatch."""
+    try:
+        source = getattr(page, "_book_source", None)
+        path = getattr(page, "_book_source_path", None)
+        fingerprint = getattr(page, "_live_upload_fingerprint", None)
+        if (not source or not path or not fingerprint or Path(path).name != source
+                or _local_source_fingerprint(path) != fingerprint
+                or not prior_history or prior_history[0] != source
+                or len(prior_history[1]) != 2 or len(prior_history[2]) != 2
+                or page.url != page._book_chat or _history(page) != prior_history):
+            return
+        h = page.evaluate_handle("""() => {
+            const nodes=Array.from(document.querySelectorAll('user-query,model-response,section[data-test-id="user-query"],section[data-test-id="model-response"]'));
+            const imgs=nodes.flatMap(n=>Array.from(n.querySelectorAll('img')));
+            if(nodes.length!==4 || imgs.length!==1) return null;
+            return {doc:document,url:location.href,nodes,raw:nodes.map(n=>n.textContent),
+                    img:imgs[0],uri:imgs[0].currentSrc||imgs[0].src,query:null,queryRaw:null};
+        }""")
+        anchor["handle"] = h
+        pixels = _text_only_source_pixels(page)
+        anchor.update(source=source,path=path,fingerprint=fingerprint,chat=page.url,pixels=pixels)
+        if not pixels or not h.evaluate("s=>!!s && s.doc===document && s.url===location.href"):
+            anchor["pixels"] = None
+    except (Error, OSError, ValueError, AttributeError, TypeError, KeyError):
+        anchor["pixels"] = None
+
+
+def _timeout_sent_identity(page, prior_history, anchor):
+    """Exact three sent queries, original four DOM nodes, optional late final response."""
+    try:
+        h = anchor.get("handle")
+        if (not h or not anchor.get("pixels") or not prior_history
+                or page.url != anchor.get("chat") or page._book_chat != page.url
+                or page._book_source != anchor.get("source")
+                or getattr(page,"_book_source_path",None) != anchor.get("path")
+                or getattr(page,"_live_upload_fingerprint",None) != anchor.get("fingerprint")
+                or _local_source_fingerprint(anchor["path"]) != anchor["fingerprint"]
+                or _text_only_source_pixels(page) != anchor["pixels"]):
+            return None
+        # The fifth node must be the original exact P3 query; never adopt a
+        # replacement, extra turn, unrelated image, or new document on Continue.
+        def stable(pin=False):
+            return h.evaluate("""(s,pin) => {
+                if(!s || s.doc!==document || s.url!==location.href) return false;
+                const nodes=Array.from(document.querySelectorAll('user-query,model-response,section[data-test-id="user-query"],section[data-test-id="model-response"]'));
+                const q=n=>n.matches('user-query,section[data-test-id="user-query"]');
+                if(![5,6].includes(nodes.length) || nodes.some((n,i)=>q(n)!==(i%2===0))) return false;
+                if(!s.nodes.every((n,i)=>n===nodes[i]&&n.isConnected&&n.textContent===s.raw[i])) return false;
+                const imgs=nodes.slice(0,5).flatMap(n=>Array.from(n.querySelectorAll('img')));
+                if(imgs.length!==1 || imgs[0]!==s.img || (s.img.currentSrc||s.img.src)!==s.uri) return false;
+                if(!s.query && pin){s.query=nodes[4];s.queryRaw=nodes[4].textContent;}
+                return s.query===nodes[4] && s.queryRaw===nodes[4].textContent;
+            }""", pin)
+        users=page.locator(QUERY)
+        turns=page.locator(TURN)
+        if users.count()!=3 or turns.count() not in (2,3):
+            return None
+        identity=_query_identity(users, page=page)
+        answers=turns.all_inner_texts()
+        if (not identity or identity[0]!=prior_history[0] or len(identity[1])!=3
+                or identity[1][:2]!=prior_history[1] or answers[:2]!=prior_history[2]
+                or not _exact_step_prompt(identity[1][2],2)
+                or (len(answers)==3 and (REFUSAL.search(answers[2]) or _TEXT_ONLY_RESTRICTION.search(answers[2])))
+                or not stable(pin=True)):
+            return None
+        return tuple(identity[1]) if stable() else None
+    except (Error, OSError, ValueError, AttributeError, TypeError, KeyError):
+        return None
 
 
 def _automatic_text_only_eligible(page, image, bound, stage, prompt, text):
@@ -2002,6 +2086,21 @@ def _hold_prior_receipt(page, stage, step, users, turns, u, n, diagnostic):
 
 def submit(page, prompt, stage, *, image=False, attached=False, timeout=900, stable=4):
     """Observe an existing verified step or make at most one send attempt."""
+    anchor = {}
+    try:
+        return _submit(page, prompt, stage, image=image, attached=attached, timeout=timeout,
+                       stable=stable, timeout_anchor=anchor)
+    finally:
+        if anchor.get("handle") is not None:
+            try:
+                anchor["handle"].dispose()
+            except Error:
+                pass
+
+
+def _submit(page, prompt, stage, *, image=False, attached=False, timeout=900, stable=4, timeout_anchor):
+    """Single-dispatch implementation; caller owns the optional timeout proof."""
+    prior_history = None
     guard(page, stage)
     users, turns = page.locator(QUERY), page.locator(TURN)
     u, n = users.count(), turns.count()
@@ -2184,6 +2283,16 @@ def submit(page, prompt, stage, *, image=False, attached=False, timeout=900, sta
                     or editor.inner_text(timeout=2000).strip() != prompt):
                 _hold_changed_source_before_dispatch(page, stage)
             page._book_upload_dispatched = True
+    if (image and bound and stage=="Tạo ảnh" and prompt==IMAGE_PROMPT and u==n==2
+            and bool(os.environ.get(STOP_FILE_ENV))):
+        _timeout_capture_anchor(page, prior_history, timeout_anchor)
+        guard(page, stage)
+        if (urlparse(page.url) != chat or users.count()!=u or turns.count()!=n
+                or page.locator(BUSY).count() or editor.count()!=1
+                or editor.inner_text(timeout=2000).strip()!=prompt or attachment_count(page)
+                or send.count()!=1 or not send.is_enabled()
+                or send.get_attribute("aria-disabled")=="true"):
+            raise Paused(f"{stage} • chat hoặc ô nhập thay đổi trước khi gửi")
     try:
         if used_enter:
             editor.press("Enter", timeout=5000)
@@ -2354,6 +2463,12 @@ def submit(page, prompt, stage, *, image=False, attached=False, timeout=900, sta
                     return text
         sleep(.5)
     if image:
+        if (bound and stage=="Tạo ảnh" and prompt==IMAGE_PROMPT and u==n==2
+                and bool(os.environ.get(STOP_FILE_ENV))):
+            # Keep the original browser open even if the receipt is incomplete.
+            # Only a verified pre-dispatch anchor and exact sent P3 permit adoption.
+            return _automatic_text_only_review(page, latest_responses(page), "",
+                                               prior_history, old, timeout_anchor=timeout_anchor)
         raise Paused(f"{stage} • hết thời gian chờ ảnh trong phản hồi mới nhất, không gửi lại")
     raise Paused(f"{stage} • chưa xác nhận được kết quả, đã dừng để tránh gửi trùng")
 
