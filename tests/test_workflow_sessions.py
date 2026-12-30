@@ -73,6 +73,30 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.factories["book-4"].processes[0].stdin.writes,[pm.CONFIRM_PREFIX+"b"*64+"\n"])
         window.create_confirmation_dialog.assert_not_called()
 
+    def test_window_manager_global_bridge_does_not_hold_worker_lock(self):
+        import threading
+        self.manager._active_windows=Mock()
+        entered, finish=threading.Event(),threading.Event()
+        result=[]
+        def discover(*args):
+            entered.set();finish.wait(3)
+            return {"supported": True,"windows":[]}
+        self.manager._active_windows.discover.side_effect=discover
+        thread=threading.Thread(target=lambda:result.append(self.bridge.list_workflow_windows()))
+        thread.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            self.assertTrue(self.manager._lock.acquire(timeout=1))
+            self.manager._lock.release()
+            self.assertTrue(self.bridge.get_initial_state("book-4")["ok"])
+        finally:
+            finish.set();thread.join(3)
+        self.assertTrue(result[0]["ok"])
+        self.manager._active_windows.focus.return_value="focused"
+        self.assertEqual(self.bridge.focus_workflow_window("opaque")["data"]["result"],"focused")
+        self.manager._active_windows.focus.assert_called_once()
+        self.assertFalse(self.manager._invoke("focus_workflow_window",("opaque",),"book-2")["ok"])
+
     def test_slow_stop_does_not_hold_other_books(self):
         import threading
         self.assertTrue(self.bridge.start_batch("main", "book-1")["ok"])

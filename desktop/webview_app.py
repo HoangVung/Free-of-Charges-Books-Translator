@@ -102,6 +102,16 @@ class WebBridge:
     def set_theme(self, theme):
         return self._call("set_theme", (theme,))
 
+    def list_workflow_windows(self):
+        if not isinstance(self._api, SessionManager):
+            return {"ok": True, "data": {"supported": False, "windows": []}}
+        return self._call("list_workflow_windows")
+
+    def focus_workflow_window(self, ticket):
+        if not isinstance(self._api, SessionManager):
+            return {"ok": True, "data": {"result": "stale"}}
+        return self._call("focus_workflow_window", (ticket,))
+
     def minimize_window(self):
         return self._call("minimize_window")
 

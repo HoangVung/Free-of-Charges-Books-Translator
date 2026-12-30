@@ -64,6 +64,12 @@
 
         </div>
 
+        <section id="window-manager" class="glass card window-manager" aria-labelledby="window-manager-title">
+          <div class="section-title"><div><h2 id="window-manager-title" data-i18n="windows_title">Active windows</h2><p data-i18n="windows_hint">Only verified app and Chromium windows. Click to restore and focus.</p></div>
+            <button id="windows-refresh" class="button secondary compact" type="button" data-i18n="windows_refresh">Refresh</button></div>
+          <div id="windows-list" class="windows-list"></div>
+          <p id="windows-status" role="status" aria-live="polite"></p>
+        </section>
         <div id="notice" class="notice hidden" role="alert"><span class="notice-icon" aria-hidden="true">!</span><span class="notice-copy"></span></div>
 
         <div id="workflow-panel" class="content-grid" role="tabpanel">

@@ -51,6 +51,9 @@ Invoke-Python -m PyInstaller `
     --hidden-import run_chatgpt_batch_books34 `
     --hidden-import pygetwindow `
     --hidden-import win32process `
+    --hidden-import win32gui `
+    --hidden-import pythoncom `
+    --hidden-import win32com.client `
     --hidden-import sqlite3 `
     --collect-binaries sqlite3 `
     desktop\webview_app.py
