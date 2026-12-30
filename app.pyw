@@ -50,6 +50,17 @@ def try_web_shell(run_webview, startup_error, error_stream=None):
 
 
 _LAUNCH_MODE = select_launch_mode() if __name__ == "__main__" else None
+_INSTANCE = None
+if _LAUNCH_MODE in {"web", "tk"} and sys.platform == "win32":
+    import atexit
+    from desktop.single_instance import acquire_instance, report_secondary
+    _instance_root = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
+                      else Path(__file__).resolve().parent)
+    _INSTANCE, _instance_status = acquire_instance(_instance_root)
+    if _INSTANCE is None:
+        raise SystemExit(report_secondary(_instance_status))
+    atexit.register(_INSTANCE.close)
+
 if _LAUNCH_MODE == "self-test":
     from desktop.webview_app import run_self_test
 
@@ -57,7 +68,7 @@ if _LAUNCH_MODE == "self-test":
 if _LAUNCH_MODE == "web":
     from desktop.webview_app import WebShellStartupError, run_webview
 
-    if try_web_shell(run_webview, WebShellStartupError):
+    if try_web_shell(lambda: run_webview(instance=_INSTANCE), WebShellStartupError):
         raise SystemExit(0)
 
 
@@ -2462,6 +2473,20 @@ def run_tk_app():
     set_windows_app_user_model_id()
     root = ctk.CTk()
     app = ChatGPTBatchApp(root)
+    if _INSTANCE is not None:
+        def register_main():
+            try:
+                from ctypes import wintypes
+                get_root = ctypes.windll.user32.GetAncestor
+                get_root.argtypes = [wintypes.HWND, wintypes.UINT]
+                get_root.restype = wintypes.HWND
+                hwnd = get_root(root.winfo_id(), 2)
+                if hwnd:
+                    _INSTANCE.register(int(hwnd))
+            except Exception:
+                pass
+        root.after_idle(register_main)
+        root.bind("<Map>", lambda e: register_main() if e.widget is root else None, add="+")
     root.mainloop()
 
 

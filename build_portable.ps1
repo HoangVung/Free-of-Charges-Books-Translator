@@ -154,6 +154,8 @@ Invoke-Python -m PyInstaller `
     --hidden-import pygetwindow `
     --hidden-import win32process `
     --hidden-import win32gui `
+    --hidden-import win32api `
+    --hidden-import win32security `
     --hidden-import pythoncom `
     --hidden-import win32com.client `
     app.pyw

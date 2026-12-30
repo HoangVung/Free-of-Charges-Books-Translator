@@ -129,6 +129,8 @@ py -3 -m playwright install chromium
 py -3 app.pyw
 ```
 
+**Windows:** Nếu app đang thu nhỏ, bấm lại đúng shortcut app hoặc chạy chính `app.pyw` từ thư mục đó. App chỉ mở lại cửa sổ đã xác minh trong cùng thư mục, tài khoản và phiên Windows, không mở thêm app/lô dịch. Sau đó dùng **Cửa sổ đang hoạt động** để tìm Chromium. Nếu Windows chưa xác nhận, kiểm tra taskbar. Chức năng có hiệu lực sau khi đã khởi động app bằng bản mới.
+
 ## Khi ảnh đã hiện nhưng app vẫn chờ hoặc chưa lưu
 
 - Nếu log còn ở `Chờ ảnh mới` và chưa có `Tải ảnh vào`, app chưa nhận diện được ảnh kết quả. Bộ nhận diện hỗ trợ cả khung tạo ảnh nằm ngoài phần văn bản trả lời; dòng `Nhận diện ảnh` giúp kiểm tra khi giao diện thay đổi.
@@ -352,6 +354,8 @@ py -3 -m pip install -r requirements.txt
 py -3 -m playwright install chromium
 py -3 app.pyw
 ```
+
+**Windows:** Use the same shortcut or run the same `app.pyw` from its installation when the app is minimized. It restores the verified main window for that installation, Windows user and session instead of opening a second app or worker. Then use **Active windows** to find Chromium. If Windows declines activation, check the taskbar. This behavior requires starting the new app version first.
 
 ## Build Windows Portable App
 
