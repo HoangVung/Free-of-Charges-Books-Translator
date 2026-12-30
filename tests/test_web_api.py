@@ -345,7 +345,7 @@ class WebApiTests(unittest.TestCase):
             "open_output_folder", "remove_account", "rename_account", "run_auto_next_now",
             "save_settings", "select_account", "set_language", "set_theme", "start_batch",
             "stop_process", "toggle_maximize_window", "move_window",
-            "confirm_existing_output",
+            "confirm_existing_output", "list_workflow_windows", "focus_workflow_window",
         })
         self.assertTrue(all(callable(getattr(bridge, name)) for name in public))
 

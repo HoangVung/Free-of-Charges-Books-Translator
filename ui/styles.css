@@ -1674,3 +1674,13 @@ html:has(.is-running) { scroll-padding-top: calc(var(--workspace-scroll-offset, 
 }
 
 .account-identity-status { font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; margin: 6px 0; }
+
+
+/* One global list for all four workflows, independent of the selected tab. */
+.window-manager .section-title p { margin: 4px 0 0; font-size: 12px; color: var(--text-secondary); }
+.windows-list { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(230px,100%),1fr)); gap: 8px; }
+.window-row { display:flex; flex-direction:column; text-align:left; align-items:flex-start; justify-content:center; height:auto; min-width:0; padding:8px 12px; white-space:normal; }
+.window-row strong, .window-row span { max-width:100%; overflow-wrap:anywhere; }
+.window-row span { font-size:11px; font-weight:400; color:var(--text-secondary); }
+#windows-status:empty { display:none; }
+#windows-status { margin:8px 0 0; font-size:12px; color:var(--text-secondary); }

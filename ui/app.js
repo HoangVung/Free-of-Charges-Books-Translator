@@ -551,6 +551,8 @@ window.batchTranslatorReceive = (message) => {
   if (target === state) {
     renderController();
   } else renderTabs();
+  if (["process_started", "process_completed", "manual_action_required"].includes(message.type)
+      && window.pywebview?.api?.list_workflow_windows) scheduleWindowRefresh();
 };
 
 async function initialize() {
@@ -567,6 +569,7 @@ async function initialize() {
     renderSession();
     bind();
     state.initialized = true;
+    if (window.pywebview?.api?.list_workflow_windows) refreshWorkflowWindows();
     pendingMessages
       .splice(0)
       .sort((left, right) => (left?.sequence || 0) - (right?.sequence || 0))
@@ -576,7 +579,73 @@ async function initialize() {
   }
 }
 
+let windowsRefreshTimer = null;
+function scheduleWindowRefresh() {
+  clearTimeout(windowsRefreshTimer);
+  windowsRefreshTimer = setTimeout(() => {
+    if (!windowsBusy && document.visibilityState !== "hidden") refreshWorkflowWindows();
+  }, 1500);
+}
+let windowsBusy = false;
+let windowsData = null;
+function renderWorkflowWindows() {
+  const panel = $("#windows-list");
+  panel.replaceChildren();
+  if (!windowsData || !windowsData.supported || windowsData.unavailable) return;
+  for (const row of windowsData.windows) {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "button secondary window-row";
+    const name = document.createElement("strong");
+    const detail = document.createElement("span");
+    const book = row.slot ? t("book_tab", {number: row.slot.split("-").at(-1)}) : "";
+    name.textContent = row.kind === "app" ? t("windows_app") :
+      [book, row.service === "gemini" ? "Gemini" : "ChatGPT", row.account].filter(Boolean).join(" · ");
+    detail.textContent = [row.title || t("windows_untitled"),
+      row.kind === "app" ? "" : t("windows_" + row.status),
+      row.minimized ? t("windows_minimized") : ""].filter(Boolean).join(" · ");
+    item.append(name, detail);
+    item.disabled = windowsBusy;
+    item.addEventListener("click", async () => {
+      if (windowsBusy) return;
+      windowsBusy = true;
+      renderWorkflowWindows();
+      $("#windows-refresh").disabled = true;
+      try {
+        const result = await api("focus_workflow_window", row.ticket);
+        $("#windows-status").textContent = t("windows_" + result.result);
+        if (result.result === "stale") windowsData = null;
+      } catch (_) { $("#windows-status").textContent = t("windows_unavailable"); }
+      finally {
+        windowsBusy = false;
+        $("#windows-refresh").disabled = false;
+        renderWorkflowWindows();
+      }
+    });
+    panel.append(item);
+  }
+}
+async function refreshWorkflowWindows() {
+  if (windowsBusy) return;
+  windowsBusy = true;
+  $("#windows-refresh").disabled = true;
+  try {
+    windowsData = await api("list_workflow_windows");
+    $("#windows-status").textContent = !windowsData.supported ? t("windows_unsupported") :
+      windowsData.unavailable ? t("windows_unavailable") :
+      windowsData.windows.some(row => row.kind === "chromium") ? "" : t("windows_none");
+  } catch (_) {
+    windowsData = null;
+    $("#windows-status").textContent = t("windows_unavailable");
+  } finally {
+    windowsBusy = false;
+    $("#windows-refresh").disabled = false;
+    renderWorkflowWindows();
+  }
+}
+
 function bind() {
+  $("#windows-refresh").addEventListener("click", refreshWorkflowWindows);
   $("#full-reflow-saved").addEventListener("click", async () => {
     const target = state;
     if (target.controller.running || target.controller.auto_next_active || target.launchPending || target.reflowPending) return;
@@ -699,6 +768,7 @@ function bind() {
     const version = ++preferenceVersions.language;
     state.language = event.target.value;
     renderText();
+    renderWorkflowWindows();
     const service = $("#service").value;
     renderIdentity(state.settings[`${service}_accounts`]?.find(item => item.id === $("#account-select").value), service);
     try {

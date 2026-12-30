@@ -7,6 +7,8 @@ from pathlib import Path
 
 from desktop.runtime import apply_form_settings, get_app_dir, get_data_dir, save_settings
 from desktop.web_api import WebApi, success, failure
+from desktop.active_windows import ActiveWindows, owner_from_api, normalize_owner
+from desktop.window_identity import _extract_hwnd
 from batch_delays import DELAY_DEFAULTS
 from resource_guard import (ResourceConflict, ResourceLease, canonical_path, claim_output,
                             configured_profiles, validate_resources, workflow_resources)
@@ -21,7 +23,8 @@ SESSION_METHODS = frozenset({
     "open_output_folder", "copy_log", "export_log", "clear_log", "confirm_existing_output",
 })
 GLOBAL_METHODS = frozenset({"get_platform_capabilities", "set_language", "set_theme",
-                            "minimize_window", "toggle_maximize_window", "close_window", "move_window"})
+                            "minimize_window", "toggle_maximize_window", "close_window", "move_window",
+                            "list_workflow_windows", "focus_workflow_window"})
 ACCOUNT_MUTATIONS = frozenset({"select_account", "add_account", "rename_account", "remove_account", "login_account"})
 
 
@@ -31,6 +34,7 @@ class SessionManager:
         self.data_dir = Path(data_dir or get_data_dir(self.app_dir))
         self._lock = threading.RLock()
         self._closed = False
+        self._active_windows = ActiveWindows(self.app_dir)
         self.sessions = {}
         for session_id in WORKFLOW_IDS:
             directory = self.data_dir if session_id == "book-1" else self.data_dir / "workflows" / session_id
@@ -94,12 +98,29 @@ class SessionManager:
             with ResourceLease(resources):
                 claim_output(api.settings)
 
+    def _window_snapshot(self):
+        # Snapshot fast controller state only; OS queries are outside this lock.
+        with self._lock:
+            if self._closed:
+                return (), None
+            owners = tuple(o for api in self.sessions.values() if (o := owner_from_api(api, normalize=False)))
+            hwnd = _extract_hwnd(self.sessions["book-1"].window)
+        return tuple(normalize_owner(o) for o in owners), hwnd
+
     def _invoke(self, method, args=(), session_id=None):
         if method not in SESSION_METHODS | GLOBAL_METHODS:
             return failure("Unsupported command")
         if session_id is not None and (not isinstance(session_id, str) or session_id not in self.sessions):
             return failure("Unknown workflow session")
         api = self.sessions[session_id or "book-1"]
+        if method in {"list_workflow_windows", "focus_workflow_window"}:
+            if session_id is not None or self._closed:
+                return failure("Window manager unavailable")
+            if method == "list_workflow_windows" and not args:
+                return success(self._active_windows.discover(*self._window_snapshot()))
+            if method == "focus_workflow_window" and len(args) == 1:
+                return success({"result": self._active_windows.focus(args[0], self._window_snapshot)})
+            return failure("Invalid window command")
         # A native dialog may remain open for minutes. It must not stop the
         # other workers' event draining or timer callbacks.
         if method in {"choose_folder", "full_reflow_saved", "stop_process"}:
