@@ -645,6 +645,18 @@ async function refreshWorkflowWindows() {
 }
 
 function bind() {
+  $("#open-pdf-tools").addEventListener("click", async () => {
+    const button = $("#open-pdf-tools");
+    if (button.disabled) return;
+    button.disabled = true;
+    $("#pdf-tools-status").textContent = t("pdf_tools_checking");
+    try {
+      const result = await api("open_pdf_tools");
+      $("#pdf-tools-status").textContent = t("pdf_tools_" + result.result);
+    } catch (_) {
+      $("#pdf-tools-status").textContent = t("pdf_tools_unavailable");
+    } finally { button.disabled = false; }
+  });
   $("#windows-refresh").addEventListener("click", refreshWorkflowWindows);
   $("#full-reflow-saved").addEventListener("click", async () => {
     const target = state;

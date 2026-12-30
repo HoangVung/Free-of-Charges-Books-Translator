@@ -8,6 +8,7 @@ from pathlib import Path
 from desktop.runtime import apply_form_settings, get_app_dir, get_data_dir, save_settings
 from desktop.web_api import WebApi, success, failure
 from desktop.active_windows import ActiveWindows, owner_from_api, normalize_owner
+from desktop.pdf_tools import PdfTools
 from desktop.window_identity import _extract_hwnd
 from batch_delays import DELAY_DEFAULTS
 from resource_guard import (ResourceConflict, ResourceLease, canonical_path, claim_output,
@@ -24,7 +25,7 @@ SESSION_METHODS = frozenset({
 })
 GLOBAL_METHODS = frozenset({"get_platform_capabilities", "set_language", "set_theme",
                             "minimize_window", "toggle_maximize_window", "close_window", "move_window",
-                            "list_workflow_windows", "focus_workflow_window"})
+                            "list_workflow_windows", "focus_workflow_window", "open_pdf_tools"})
 ACCOUNT_MUTATIONS = frozenset({"select_account", "add_account", "rename_account", "remove_account", "login_account"})
 
 
@@ -35,6 +36,7 @@ class SessionManager:
         self._lock = threading.RLock()
         self._closed = False
         self._active_windows = ActiveWindows(self.app_dir)
+        self._pdf_tools = PdfTools(self.app_dir)
         self.sessions = {}
         for session_id in WORKFLOW_IDS:
             directory = self.data_dir if session_id == "book-1" else self.data_dir / "workflows" / session_id
@@ -113,6 +115,11 @@ class SessionManager:
         if session_id is not None and (not isinstance(session_id, str) or session_id not in self.sessions):
             return failure("Unknown workflow session")
         api = self.sessions[session_id or "book-1"]
+        if method == "open_pdf_tools":
+            if session_id is not None or args or self._closed:
+                return failure("Invalid PDF Tools command")
+            # An explicit local app action, outside the shared worker lock.
+            return success({"result":self._pdf_tools.open()})
         if method in {"list_workflow_windows", "focus_workflow_window"}:
             if session_id is not None or self._closed:
                 return failure("Window manager unavailable")
