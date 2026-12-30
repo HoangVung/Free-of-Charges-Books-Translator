@@ -177,7 +177,7 @@ def run_self_test() -> int:
         api._shutdown()
 
 
-def run_webview() -> None:
+def run_webview(*, instance=None) -> None:
     """Run the production web shell with a startup-only typed boundary."""
     initialized = False
     api = None
@@ -221,10 +221,14 @@ def run_webview() -> None:
 
         def on_loaded():
             enable_windows_taskbar_minimize(window)
+            if instance is not None:
+                instance.register(window)
             api._start_dispatcher()
 
         def on_shown():
             enable_windows_taskbar_minimize(window)
+            if instance is not None:
+                instance.register(window)
 
         def on_closed():
             api._shutdown()
@@ -251,7 +255,20 @@ def run_webview() -> None:
 
 
 def main() -> None:
-    run_webview()
+    # The standalone portable shell uses this entry; app.pyw holds the
+    # same guard across a possible Tk fallback and calls run_webview directly.
+    if sys.platform != "win32":
+        run_webview()
+        return
+    from desktop.runtime import get_app_dir
+    from desktop.single_instance import acquire_instance, report_secondary
+    instance, status = acquire_instance(get_app_dir())
+    if instance is None:
+        raise SystemExit(report_secondary(status))
+    try:
+        run_webview(instance=instance)
+    finally:
+        instance.close()
 
 
 if __name__ == "__main__":
