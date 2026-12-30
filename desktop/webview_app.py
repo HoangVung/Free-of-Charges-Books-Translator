@@ -102,6 +102,11 @@ class WebBridge:
     def set_theme(self, theme):
         return self._call("set_theme", (theme,))
 
+    def open_pdf_tools(self):
+        if not isinstance(self._api, SessionManager):
+            return {"ok": True, "data": {"result": "unsupported"}}
+        return self._call("open_pdf_tools")
+
     def list_workflow_windows(self):
         if not isinstance(self._api, SessionManager):
             return {"ok": True, "data": {"supported": False, "windows": []}}

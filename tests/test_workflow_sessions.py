@@ -73,6 +73,28 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.factories["book-4"].processes[0].stdin.writes,[pm.CONFIRM_PREFIX+"b"*64+"\n"])
         window.create_confirmation_dialog.assert_not_called()
 
+    def test_pdf_tools_open_global_bridge_does_not_hold_worker_lock(self):
+        import threading
+        self.manager._pdf_tools=Mock()
+        entered,finish=threading.Event(),threading.Event()
+        result=[]
+        def open_pdf():
+            entered.set();finish.wait(3);return "focused"
+        self.manager._pdf_tools.open.side_effect=open_pdf
+        thread=threading.Thread(target=lambda:result.append(self.bridge.open_pdf_tools()))
+        thread.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            self.assertTrue(self.manager._lock.acquire(timeout=1))
+            self.manager._lock.release()
+            self.assertTrue(self.bridge.get_initial_state("book-4")["ok"])
+        finally:
+            finish.set();thread.join(3)
+        self.assertEqual(result[0]["data"]["result"],"focused")
+        self.assertFalse(self.manager._invoke("open_pdf_tools",("foreign.exe",))["ok"])
+        self.assertFalse(self.manager._invoke("open_pdf_tools",(),"book-2")["ok"])
+        self.manager._pdf_tools.open.assert_called_once()
+
     def test_window_manager_global_bridge_does_not_hold_worker_lock(self):
         import threading
         self.manager._active_windows=Mock()

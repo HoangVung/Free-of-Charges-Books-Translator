@@ -129,7 +129,7 @@ py -3 -m playwright install chromium
 py -3 app.pyw
 ```
 
-**Windows:** Nếu app đang thu nhỏ, bấm lại đúng shortcut app hoặc chạy chính `app.pyw` từ thư mục đó. App chỉ mở lại cửa sổ đã xác minh trong cùng thư mục, tài khoản và phiên Windows, không mở thêm app/lô dịch. Sau đó dùng **Cửa sổ đang hoạt động** để tìm Chromium. Nếu Windows chưa xác nhận, kiểm tra taskbar. Chức năng có hiệu lực sau khi đã khởi động app bằng bản mới.
+**Windows:** Nếu app đang thu nhỏ, bấm lại đúng shortcut app hoặc chạy chính `app.pyw` từ thư mục đó. App chỉ mở lại cửa sổ đã xác minh trong cùng thư mục, tài khoản và phiên Windows, không mở thêm app/lô dịch. Sau đó dùng **Cửa sổ đang hoạt động** để tìm Chromium. Nếu Windows chưa xác nhận, kiểm tra taskbar. Chức năng có hiệu lực sau khi đã khởi động app bằng bản mới. Nút **Mở Vung PDF Tools** kiểm tra cửa sổ đang mở trong thư mục cài đặt bên cạnh, hoặc khởi động app đã cài khi chưa chạy. Không tự chọn hoặc ghép tệp.
 
 ## Khi ảnh đã hiện nhưng app vẫn chờ hoặc chưa lưu
 
@@ -355,7 +355,7 @@ py -3 -m playwright install chromium
 py -3 app.pyw
 ```
 
-**Windows:** Use the same shortcut or run the same `app.pyw` from its installation when the app is minimized. It restores the verified main window for that installation, Windows user and session instead of opening a second app or worker. Then use **Active windows** to find Chromium. If Windows declines activation, check the taskbar. This behavior requires starting the new app version first.
+**Windows:** Use the same shortcut or run the same `app.pyw` from its installation when the app is minimized. It restores the verified main window for that installation, Windows user and session instead of opening a second app or worker. Then use **Active windows** to find Chromium. If Windows declines activation, check the taskbar. This behavior requires starting the new app version first. **Open Vung PDF Tools** focuses the verified existing sibling installation, or starts the installed app if none exists. It never automatically selects or merges files.
 
 ## Build Windows Portable App
 
