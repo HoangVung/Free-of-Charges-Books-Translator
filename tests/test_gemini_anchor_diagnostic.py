@@ -90,3 +90,32 @@ class Presentation(unittest.TestCase):
         self.assertNotIn("SECRET",_display_log("Gemini | live download pre-click: download_control; capture=SECRET\n"))
         self.assertEqual("",_display_log("Gemini | review evidence: SECRET/SECRET\n"))
         self.assertEqual("",_display_log("Gemini | live download receipt: SECRET\n"))
+
+    def test_preclick_specific_capture_and_recheck_visible_in_one_line(self):
+        line="Gemini | live download pre-click: post_hover_identity; capture=history; recheck=not_observed\n"
+        view=_display_log(line)
+        self.assertEqual(view.count("\n"),1)
+        self.assertIn("ảnh sau khi mở nút tải",view)
+        self.assertIn("Bằng chứng: lịch sử",view)
+        self.assertIn("Kiểm lại: chưa kiểm tra",view)
+
+    def test_postclick_exact_category_does_not_expose_raw_history_or_url(self):
+        line=('Gemini | live download receipt: download_dimensions_differ; single_event_verified; '
+              'capture=verified; recheck=history; history={"url":"https://private.example/token",'
+              '"answer":"SECRET; capture=result_pixels"}; preview=[1,2]; downloaded=[3,4]\n')
+        view=_display_log(line)
+        self.assertEqual(view.count("\n"),1)
+        self.assertIn("kích thước tệp tải khác ảnh xem trước",view)
+        self.assertIn("một biên nhận tải",view)
+        self.assertIn("Bằng chứng: đã xác minh",view)
+        self.assertIn("Kiểm lại: lịch sử",view)
+        for bad in ("SECRET","private.example","token","preview","downloaded","[1,2]"):
+            self.assertNotIn(bad,view)
+
+    def test_unknown_or_injected_categories_are_not_displayed(self):
+        lines=("Gemini | live download pre-click: post_hover_identity; capture=history https://secret; recheck=token\n"
+               "Gemini | live download receipt: https://private.example; capture=verified; recheck=history\n")
+        view=_display_log(lines)
+        self.assertIn("ảnh sau khi mở nút tải",view)
+        for bad in ("secret","token","private.example","đã xác minh","lịch sử"):
+            self.assertNotIn(bad,view)

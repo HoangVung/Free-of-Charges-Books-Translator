@@ -79,6 +79,38 @@ def json_safe(value: Any) -> Any:
     return str(value)
 
 
+# Fixed tokens only. Never expose raw receipt JSON, source paths, IDs or URLs.
+_DOWNLOAD_EVIDENCE_LABELS = {
+    "not_observed": "chưa kiểm tra", "source_binding": "liên kết nguồn",
+    "document": "tài liệu chat", "chat": "chat", "account": "tài khoản",
+    "source_pixels": "pixel nguồn", "history": "lịch sử",
+    "result_pixels": "pixel ảnh kết quả", "pixel_or_history_mismatch": "pixel/lịch sử không khớp",
+    "observation": "quan sát", "verified": "đã xác minh",
+    "source_or_document_binding": "liên kết nguồn/chat",
+    "source_pixels_differ": "pixel nguồn thay đổi", "result_pixels_differ": "pixel kết quả thay đổi",
+    "history_differ": "lịch sử thay đổi", "result_dimensions_differ": "kích thước kết quả thay đổi",
+    "original_proof_unavailable": "thiếu bằng chứng ảnh gốc",
+    "event_owner_unverified": "chưa xác minh trang tải",
+    "original_pixels_unavailable": "thiếu pixel/kích thước gốc",
+    "download_dimensions_differ": "kích thước tệp tải khác ảnh xem trước",
+    "download_image_shape_unverified": "dạng ảnh tải chưa xác minh",
+    "original_pixels_verified": "pixel tệp tải khớp",
+    "download_pixels_differ": "pixel tệp tải khác", "download_pixels_unreadable": "không đọc được pixel tệp tải",
+    "single_event_verified": "một biên nhận tải", "event_count_unverified": "số biên nhận chưa xác minh",
+}
+
+
+def _download_evidence_text(parts):
+    fields = {}
+    for part in parts:
+        name, sep, value = part.strip().partition("=")
+        if sep and name in ("capture", "recheck") and name not in fields:
+            fields[name] = _DOWNLOAD_EVIDENCE_LABELS.get(value.strip())
+    return "; ".join(label + ": " + fields[key]
+                     for key, label in (("capture", "Bằng chứng"), ("recheck", "Kiểm lại"))
+                     if fields.get(key))
+
+
 def _display_log(text: str) -> str:
     """Presentation only. Never alter controller events, copy or export."""
     out = []
@@ -105,7 +137,9 @@ def _display_log(text: str) -> str:
                      "original_proof": "bằng chứng gốc", "download_control": "nút tải",
                      "post_hover_identity": "ảnh sau khi mở nút tải"}.get(stage)
             if label:
-                out.append("Gemini • Kiểm tra trước tải: " + label + ".\n")
+                evidence = _download_evidence_text(msg.partition(": ")[2].split(";")[1:3])
+                out.append("Gemini • Kiểm tra trước tải: " + label +
+                           ("; " + evidence if evidence else "") + ".\n")
             continue
         if msg.startswith("Gemini | review evidence: "):
             category = msg.partition(": ")[2].split("/")
@@ -124,8 +158,21 @@ def _display_log(text: str) -> str:
                     out.append("Gemini • Lý do chưa xác minh nguồn: " + reason + ".\n")
             continue
         if msg.startswith("Gemini | live download receipt: "):
-            # Receipt categories remain in the full copy/export; ordinary UI
-            # now has the explicit phase lines above, not a technical dump.
+            # Receipt metadata stays in copy/export. Render a single compact,
+            # allowlisted reason; never parse or display the raw history JSON.
+            parts = msg.partition(": ")[2].split(";")
+            receipt_code = parts[0].strip()
+            receipt = (_DOWNLOAD_EVIDENCE_LABELS.get(receipt_code) if receipt_code in {
+                "original_proof_unavailable", "event_owner_unverified", "original_pixels_unavailable",
+                "download_dimensions_differ", "download_image_shape_unverified", "original_pixels_verified",
+                "download_pixels_differ", "download_pixels_unreadable"} else None)
+            if receipt:
+                event_code = parts[1].strip() if len(parts) > 1 else ""
+                event = (_DOWNLOAD_EVIDENCE_LABELS.get(event_code) if event_code in {
+                    "single_event_verified", "event_count_unverified"} else None)
+                evidence = _download_evidence_text(parts[2:4])
+                summary = "; ".join(x for x in (receipt, event, evidence) if x)
+                out.append("Gemini • Kiểm tra sau tải: " + summary + ".\n")
             continue
         if msg.startswith(("Gemini | prior receipt diagnostic:", "Gemini | saved image diagnostic:",
                            "Gemini | source pixel diagnostic:", "Gemini | source upload proof:",
