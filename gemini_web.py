@@ -1934,7 +1934,8 @@ def _history(page, diagnostic=None, manual_candidate=None):
             folder = _log_refusal_response("Tiếp tục", answer, reason)
             raise ProviderResponseError("Tiếp tục", reason, folder)
         if i < 2 and (not answer or _TEXT_ONLY.search(answer)):
-            return reject("empty_or_text_only_prior_response", response_index=i+1)
+            return reject("empty_or_text_only_prior_response", response_index=i+1,
+                          prior_response_kind="empty" if not answer else "text_only")
         if i < len(texts) - 1 and candidates(turns.nth(i)):
             return reject("unexpected_prior_image", response_index=i+1)
         if i == 2 and len(texts) == 4 and not _TEXT_ONLY.search(answer):
@@ -2936,10 +2937,41 @@ def _result_dimensions(page, media):
 
 
 
-def _download_observation(provider, page, chat, observation, *, render_viewport=False, viewport_binding=None):
-    """Retry only the already-proven offscreen semantic prompt condition.
+def _offscreen_empty_prior_response(details):
+    # This condition only proposes a bounded re-observation. It never treats
+    # an empty or text-only answer as valid history.
+    return (details.get("reason") == "empty_or_text_only_prior_response"
+            and details.get("prior_response_kind") == "empty"
+            and details.get("response_index") in (1, 2)
+            and details.get("query_count") == details.get("response_count") == 3)
 
-    Reuse the existing ordered viewport scanner: it requires all six original
+
+def _render_empty_prior_response(page, details):
+    if not _offscreen_empty_prior_response(details):
+        return False
+    try:
+        return page.locator(TURN).nth(details["response_index"] - 1).evaluate("""async r => {
+            const b=r.getBoundingClientRect();
+            // Require hidden layout/offscreen response with existing raw text.
+            // Never read offscreen text as a substitute for the rendered answer.
+            if(!r.isConnected || !r.textContent.trim() || r.querySelector('img') ||
+                !(b.bottom<=0 || b.top>=innerHeight ||
+                  !r.checkVisibility({contentVisibilityAuto:true}))) return false;
+            r.scrollIntoView({behavior:'instant',block:'center',inline:'nearest'});
+            await new Promise(done=>setTimeout(done,120));
+            const now=r.getBoundingClientRect();
+            return r.isConnected && now.bottom>0 && now.top<innerHeight &&
+                r.checkVisibility({opacityProperty:true,visibilityProperty:true,contentVisibilityAuto:true}) &&
+                Boolean(r.innerText.trim());
+        }""", timeout=1500)
+    except (Error, AttributeError, TypeError):
+        return False
+
+
+def _download_observation(provider, page, chat, observation, *, render_viewport=False, viewport_binding=None):
+    """Re-observe only a specifically recognized exact-history viewport condition.
+
+    Reuse the existing ordered viewport binding: it requires all six original
     turn nodes, raw text and image URIs unchanged throughout the scan.
     No navigation, new turn, prompt, or download action is issued.
     """
@@ -2951,17 +2983,22 @@ def _download_observation(provider, page, chat, observation, *, render_viewport=
         if (not render_viewport or observation.get("phase") not in ("history", "pixel_or_history_mismatch")
                 or getattr(page, "_book_render_turns", False)
                 or page.url != chat or page._book_chat != chat
-                or viewport_binding is None or not viewport_binding()
-                or not _render_source_turn(page, details, 3)):
+                or viewport_binding is None or not viewport_binding()):
+            raise
+        prior_response = _offscreen_empty_prior_response(details)
+        if prior_response:
+            if not _render_empty_prior_response(page, details):
+                raise
+        elif not _render_source_turn(page, details, 3):
             raise
         guard(page, "Tải ảnh")
-        if page.url != chat or page._book_chat != chat:
+        if page.url != chat or page._book_chat != chat or not viewport_binding():
             raise
         # The ordered scan's proof is temporary and must never authorize a
         # later job or change the ordinary pre-dispatch history guard.
         observation["viewport_recheck_attempted"] = True
         original_render = getattr(page, "_book_render_turns", False)
-        page._book_render_turns = True
+        page._book_render_turns = not prior_response
         try:
             evidence, identity, media = saved_result.observe(
                 provider, page, chat, None, None, diagnostic=observation)
@@ -2982,7 +3019,7 @@ def _download_history_diagnostic(target, phase, observation):
     target[phase+"_history"] = {
         k: v for k,v in details.items() if k in (
             "reason", "query_count", "response_count", "prompt_index",
-            "prompt_dom_reason", "response_index")
+            "prompt_dom_reason", "response_index", "prior_response_kind")
         and isinstance(v,(str,int))
         and (not isinstance(v,str) or re.fullmatch(r"[a-z0-9_]{1,80}",v))}
     if observation.get("viewport_recheck_attempted"):
@@ -3307,12 +3344,13 @@ def download(page, destination, src, normalize, validate):
             return candidate
         details = proof_diagnostic.get("recheck_history") or {}
         if (not same_event() or viewport_retry_attempted
-                or details.get("reason") != "prompt_mismatch"
-                or details.get("prompt_dom_reason") != "semantic_prompt_or_outside_text_mismatch"
-                or details.get("query_count") != 3 or details.get("response_count") != 3):
+                or details.get("query_count") != 3 or details.get("response_count") != 3
+                or not (_offscreen_empty_prior_response(details) or (
+                    details.get("reason") == "prompt_mismatch" and
+                    details.get("prompt_dom_reason") == "semantic_prompt_or_outside_text_mismatch"))):
             return None
         # One bounded viewport scan when the ordinary exact proof failed
-        # for the specifically recognized offscreen-prompt condition.
+        # for a specifically recognized offscreen history condition.
         viewport_retry_attempted = True
         candidate = proof[0](allow_viewport_recheck=True)
         if candidate and same_event():

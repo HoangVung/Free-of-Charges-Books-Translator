@@ -139,7 +139,7 @@ def observe(g,page,url,email,manual,diagnostic=None):
         if diagnostic is not None:
             diagnostic["history_detail"] = {k: details[k] for k in (
                 "reason", "query_count", "response_count", "prompt_index",
-                "prompt_dom_reason", "response_index") if k in details}
+                "prompt_dom_reason", "response_index", "prior_response_kind") if k in details}
         if history and (len(history[1]) != 3 or len(history[2]) != 3):
             if diagnostic is not None:
                 diagnostic["history_detail"]["reason"] = "not_exact_three_turns"
