@@ -64,13 +64,16 @@ class Binding:
     account_name: str = ""
     profile: str = ""
 
-    def identity(self):
+    def owner_identity(self):
+        return (None if not self.owner else (self.owner.slot, self.owner.worker_pid,
+                self.owner.run_id, self.owner.service), self.worker, self.account_id, self.profile)
+
+    def identity(self, *, include_title=True):
         w = self.window
-        # Minimize/status may legitimately change without replacing the window.
-        return (w.hwnd, w.pid, w.thread, w.class_name, w.title, self.process,
-                None if not self.owner else (self.owner.slot, self.owner.worker_pid,
-                    self.owner.run_id, self.owner.service),
-                self.worker, self.account_id, self.profile)
+        # Title changes are admitted separately, only for a unique verified
+        # Chromium window. Minimize/status are never ownership evidence.
+        return (w.hwnd, w.pid, w.thread, w.class_name,
+                w.title if include_title else None, self.process, self.owner_identity())
 
 
 def owner_from_api(api, *, normalize=True):
@@ -253,37 +256,67 @@ class WindowsBackend:
         finally:
             pythoncom.CoUninitialize()
 
-    def focus(self, window):
-        # OS foreground protections remain in effect. No synthetic keys,
-        # forced foreground tricks or input-thread attachment.
+    def unique_browser_window(self, window):
+        # Count even windows which might not have yielded readable titles or
+        # profiles. A second top-level Chromium HWND under the same process
+        # makes title relaxation unsafe.
+        return [entry for entry in self.windows()
+                if entry[1] == window.pid and entry[3] == "Chrome_WidgetWin_1"] == [
+                    (window.hwnd, window.pid, window.thread, window.class_name)]
+
+    def focus(self, window, *, allow_title_change=False, validate_process=lambda: True):
+        # One activation request only. Windows foreground restrictions remain
+        # in effect; no synthetic keys, retries or input-thread attachment.
         try:
             def current_matches():
+                if not validate_process():
+                    return False
                 current = self.window(window.hwnd, expected_pid=window.pid,
                                       expected_thread=window.thread, expected_class=window.class_name)
-                return bool(current and current.title == window.title)
+                return bool(current and (current.title == window.title or
+                            (allow_title_change and self.unique_browser_window(window))))
             if not current_matches():
-                return False
+                return "stale"
+            restored = False
             if self.gui.IsIconic(window.hwnd):
                 self.user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
                 self.user32.ShowWindowAsync.restype = wintypes.BOOL
                 if not self.user32.ShowWindowAsync(window.hwnd, 9):  # SW_RESTORE
-                    return False
-                # Restore is asynchronous. Wait a short bounded interval for
-                # this same window, never activate a replacement or fake input.
+                    return "foreground_denied"
                 for _ in range(10):
                     if not current_matches():
-                        return False
+                        return "stale"
                     if not self.gui.IsIconic(window.hwnd):
+                        restored = True
                         break
                     time.sleep(.05)
                 else:
-                    return False
+                    return "foreground_denied"
             if not current_matches():
-                return False
-            self.gui.SetForegroundWindow(window.hwnd)
-            return current_matches() and self.gui.GetForegroundWindow() == window.hwnd and not self.gui.IsIconic(window.hwnd)
+                return "stale"
+            try:
+                self.gui.SetForegroundWindow(window.hwnd)
+            except Exception:
+                # Windows can deny activation or complete asynchronously.
+                # Never send a second activation, simply observe the result.
+                pass
+            deadline = time.monotonic() + .5
+            for i in range(11):
+                if not current_matches():
+                    return "stale"
+                if self.gui.GetForegroundWindow() == window.hwnd and not self.gui.IsIconic(window.hwnd):
+                    return "focused"
+                remaining = deadline - time.monotonic()
+                if i == 10 or remaining <= 0:
+                    break
+                time.sleep(min(.05, remaining))
+            if not current_matches():
+                return "stale"
+            if not self.gui.IsIconic(window.hwnd):
+                return "restored_unverified" if restored else "visible_unverified"
+            return "foreground_denied"
         except Exception:
-            return False
+            return "foreground_denied"
 
 
 class ActiveWindows:
@@ -375,8 +408,13 @@ class ActiveWindows:
             rows = []
             for binding in bindings:
                 ticket = secrets.token_hex(24)
-                self._tickets[ticket] = binding
                 owner = binding.owner
+                try:
+                    unique = bool(owner and sum(b.owner_identity() == binding.owner_identity() for b in bindings) == 1
+                                  and self._backend().unique_browser_window(binding.window))
+                except Exception:
+                    unique = False
+                self._tickets[ticket] = (binding, unique, time.monotonic())
                 rows.append({"ticket":ticket,"kind":"chromium" if owner else "app",
                              "slot":owner.slot if owner else "",
                              "service":owner.service if owner else "",
@@ -390,16 +428,25 @@ class ActiveWindows:
         if not isinstance(ticket,str) or re.fullmatch(r"[0-9a-f]{48}",ticket) is None:
             return "stale"
         with self._lock:
-            old = self._tickets.get(ticket)
-            if old is None:
+            entry = self._tickets.get(ticket)
+            if entry is None:
                 return "stale"
+            old, was_unique, listed_at = entry
             try:
                 owners, app_hwnd = snapshot()
-                matches = [b for b in self._bindings(owners, app_hwnd)
-                           if b.identity() == old.identity()]
+                bindings = self._bindings(owners, app_hwnd)
+                matches = [b for b in bindings if b.identity(include_title=False) == old.identity(include_title=False)]
                 if len(matches) != 1:
                     return "stale"
                 item = matches[0]
+                # A title is display metadata when the same exact Chromium
+                # HWND is the sole verified window for this owner/profile,
+                # both at listing and activation. Short age bounds reuse risk.
+                allow_title_change = bool(item.owner and was_unique and time.monotonic()-listed_at <= 30
+                    and sum(b.owner_identity() == item.owner_identity() for b in bindings) == 1
+                    and self._backend().unique_browser_window(item.window))
+                if item.window.title != old.window.title and not allow_title_change:
+                    return "stale"
                 # Revalidate the current run once more immediately before focus.
                 owners, app_hwnd = snapshot()
                 if item.owner:
@@ -409,10 +456,12 @@ class ActiveWindows:
                         return "stale"
                 elif app_hwnd != item.window.hwnd:
                     return "stale"
-                if self._backend().process(item.process.pid,item.process.parent) != item.process:
+                def validate_process():
+                    return (self._backend().process(item.process.pid,item.process.parent) == item.process
+                            and (not item.worker or self._backend().process(item.worker.pid,item.worker.parent) == item.worker))
+                if not validate_process():
                     return "stale"
-                if item.worker and self._backend().process(item.worker.pid,item.worker.parent) != item.worker:
-                    return "stale"
-                return "focused" if self._backend().focus(item.window) else "foreground_denied"
+                return self._backend().focus(item.window, allow_title_change=allow_title_change,
+                                             validate_process=validate_process)
             except Exception:
                 return "stale"

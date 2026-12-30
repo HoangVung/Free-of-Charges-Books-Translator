@@ -29,10 +29,13 @@ class Backend:
     def profile(self,p):
         self.profile_queried.append(p.pid)
         return self.profiles.get(p.pid,"")
-    def focus(self,w):
-        if self.deny:return False
+    def unique_browser_window(self,w):
+        return [x.hwnd for x in self.ws.values() if x.pid==w.pid and x.class_name=="Chrome_WidgetWin_1"]==[w.hwnd]
+    def focus(self,w,*,allow_title_change=False,validate_process=lambda:True):
+        if not validate_process():return "stale"
+        if self.deny:return "foreground_denied"
         self.focused.append(w)
-        return True
+        return "focused"
 
 
 class Isolation(unittest.TestCase):
@@ -87,8 +90,8 @@ class Isolation(unittest.TestCase):
         token=self.ticket("app")
         self.assertEqual(self.service.focus(token,self.snapshot),"focused")
         self.assertEqual(self.b.focused[-1].hwnd,100)
-    def test_closed_reused_handle_or_changed_title_rejected(self):
-        for change in ("closed","pid","thread","title","created"):
+    def test_closed_reused_handle_rejected(self):
+        for change in ("closed","pid","thread","created"):
             with self.subTest(change=change):
                 original=self.b.ws[200]
                 proc=self.b.ps[22]
@@ -96,12 +99,45 @@ class Isolation(unittest.TestCase):
                 if change=="closed":self.b.ws.pop(200)
                 elif change=="pid":self.b.ws[200]=replace(original,pid=32)
                 elif change=="thread":self.b.ws[200]=replace(original,thread=999)
-                elif change=="title":self.b.ws[200]=replace(original,title="Changed")
                 else:self.b.ps[22]=replace(proc,created=42)
                 self.assertEqual(self.service.focus(token,self.snapshot),"stale")
                 self.assertFalse(self.b.focused)
                 self.b.ws[200]=original
                 self.b.ps[22]=proc
+    def test_unique_same_window_title_change_allowed_for_browser_only(self):
+        token=self.ticket("chromium","book-1")
+        self.b.ws[200]=replace(self.b.ws[200],title="Математика в Кванте")
+        self.assertEqual(self.service.focus(token,self.snapshot),"focused")
+        self.assertEqual(self.b.focused[-1].hwnd,200)
+        token=self.ticket("app")
+        self.b.ws[100]=replace(self.b.ws[100],title="Changed")
+        self.assertEqual(self.service.focus(token,self.snapshot),"stale")
+    def test_title_changed_with_second_window_at_listing_or_focus_stays_stale(self):
+        for at_listing in (True,False):
+            self.b.ws[200]=replace(self.b.ws[200],title="Old title")
+            self.b.ws.pop(202,None)
+            other=Window(202,22,21,"Chrome_WidgetWin_1","Second",False)
+            if at_listing:self.b.ws[202]=other
+            token=self.ticket("chromium","book-1")
+            self.b.ws[200]=replace(self.b.ws[200],title="New title")
+            if at_listing:self.b.ws.pop(202)
+            else:self.b.ws[202]=other
+            self.assertEqual(self.service.focus(token,self.snapshot),"stale")
+        self.assertFalse(self.b.focused)
+    def test_old_title_ticket_expired_cannot_relax(self):
+        from unittest.mock import patch
+        with patch("desktop.active_windows.time.monotonic",return_value=1):
+            token=self.ticket("chromium","book-1")
+        self.b.ws[200]=replace(self.b.ws[200],title="New title")
+        with patch("desktop.active_windows.time.monotonic",return_value=32):
+            self.assertEqual(self.service.focus(token,self.snapshot),"stale")
+        self.assertFalse(self.b.focused)
+    def test_title_changed_with_reused_process_still_stale(self):
+        token=self.ticket("chromium","book-1")
+        self.b.ws[200]=replace(self.b.ws[200],title="New title")
+        self.b.ps[22]=replace(self.b.ps[22],created=77)
+        self.assertEqual(self.service.focus(token,self.snapshot),"stale")
+        self.assertFalse(self.b.focused)
     def test_run_ended_or_restarted_same_pid_rejected(self):
         token=self.ticket("chromium","book-1")
         self.owners=[self.c]
@@ -169,18 +205,74 @@ class NativeFocusCalls(unittest.TestCase):
         self.b.user32.ShowWindowAsync.return_value=True
         self.b.gui.GetForegroundWindow.return_value=200
     def test_restore_and_foreground_exact_window(self):
-        self.assertTrue(self.b.focus(self.w))
+        self.assertEqual(self.b.focus(self.w),"focused")
         self.b.user32.ShowWindowAsync.assert_called_once_with(200,9)
         self.b.gui.SetForegroundWindow.assert_called_once_with(200)
     def test_failed_restore_no_focus(self):
         self.b.user32.ShowWindowAsync.return_value=False
-        self.assertFalse(self.b.focus(self.w))
+        self.assertEqual(self.b.focus(self.w),"foreground_denied")
         self.b.gui.SetForegroundWindow.assert_not_called()
     def test_foreground_denied_not_success(self):
+        from unittest.mock import patch
         self.b.gui.GetForegroundWindow.return_value=999
-        self.assertFalse(self.b.focus(self.w))
+        with patch("desktop.active_windows.time.sleep"):
+            self.assertEqual(self.b.focus(self.w),"restored_unverified")
+        self.b.gui.SetForegroundWindow.assert_called_once_with(200)
     def test_reused_hwnd_no_restore_no_focus(self):
         self.b.window.return_value=None
-        self.assertFalse(self.b.focus(self.w))
+        self.assertEqual(self.b.focus(self.w),"stale")
         self.b.user32.ShowWindowAsync.assert_not_called()
+        self.b.gui.SetForegroundWindow.assert_not_called()
+
+
+    def test_late_foreground_observation_no_second_activation(self):
+        from unittest.mock import patch
+        self.b.gui.IsIconic.side_effect=None
+        self.b.gui.IsIconic.return_value=False
+        self.b.gui.GetForegroundWindow.side_effect=[999,999,200]
+        with patch("desktop.active_windows.time.sleep"):
+            self.assertEqual(self.b.focus(self.w),"focused")
+        self.b.gui.SetForegroundWindow.assert_called_once_with(200)
+
+    def test_os_exception_but_late_focus_confirmed_without_retry(self):
+        from unittest.mock import patch
+        self.b.gui.IsIconic.side_effect=None
+        self.b.gui.IsIconic.return_value=False
+        self.b.gui.SetForegroundWindow.side_effect=OSError("OS denied")
+        self.b.gui.GetForegroundWindow.side_effect=[999,200]
+        with patch("desktop.active_windows.time.sleep"):
+            self.assertEqual(self.b.focus(self.w),"focused")
+        self.b.gui.SetForegroundWindow.assert_called_once_with(200)
+
+    def test_open_not_minimized_but_never_foreground_is_not_success(self):
+        from unittest.mock import patch
+        self.b.gui.IsIconic.side_effect=None
+        self.b.gui.IsIconic.return_value=False
+        self.b.gui.GetForegroundWindow.return_value=999
+        with patch("desktop.active_windows.time.sleep"):
+            self.assertEqual(self.b.focus(self.w),"visible_unverified")
+        self.b.gui.SetForegroundWindow.assert_called_once_with(200)
+
+    def test_process_changed_during_foreground_observation_stale(self):
+        from unittest.mock import patch
+        self.b.gui.IsIconic.side_effect=None
+        self.b.gui.IsIconic.return_value=False
+        self.b.gui.GetForegroundWindow.return_value=999
+        with patch("desktop.active_windows.time.sleep"):
+            self.assertEqual(self.b.focus(self.w,validate_process=Mock(side_effect=[True,True,False])),"stale")
+        self.b.gui.SetForegroundWindow.assert_called_once_with(200)
+
+    def test_title_changes_during_activation_only_when_native_window_unique(self):
+        # A dynamic caption is not sufficient to retarget a different HWND.
+        self.b.window.return_value=replace(self.w,title="Now a math title")
+        self.b.unique_browser_window=Mock(return_value=True)
+        self.b.gui.IsIconic.side_effect=None
+        self.b.gui.IsIconic.return_value=False
+        self.assertEqual(self.b.focus(self.w,allow_title_change=True),"focused")
+        self.b.gui.SetForegroundWindow.assert_called_once_with(200)
+
+    def test_title_changes_during_activation_ambiguous_never_activate(self):
+        self.b.window.return_value=replace(self.w,title="Now a math title")
+        self.b.unique_browser_window=Mock(return_value=False)
+        self.assertEqual(self.b.focus(self.w,allow_title_change=True),"stale")
         self.b.gui.SetForegroundWindow.assert_not_called()
