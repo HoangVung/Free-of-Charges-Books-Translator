@@ -14,7 +14,7 @@ class TimeoutReview(unittest.TestCase):
     setUpClass = classmethod(fixture.Browser.setUpClass.__func__)
     fixture = fixture.Browser.fixture
 
-    def exercise(self, scenario, *, no_response=False, interactive=True):
+    def exercise(self, scenario, *, no_response=False, interactive=True, delayed_readback=False):
         f,p,h,cfg,canvas=self.fixture(upload=True)
         p._automatic_batch=True
         p.evaluate("""noResponse=>{
@@ -61,8 +61,22 @@ class TimeoutReview(unittest.TestCase):
                 p.evaluate("document.querySelectorAll('model-response')[2].textContent='You have reached your image generation limit.'")
             elif scenario=='security':
                 p.evaluate("document.querySelectorAll('model-response')[2].textContent='Unusual activity. Verify you are human.'")
+        # Simulate the transient semantic readback failure while keeping the
+        # actual browser's immutable pre-dispatch and sent-query DOM proof.
+        identity=g._timeout_sent_identity
+        observed=[]
+        def readback(*args, **kwargs):
+            if delayed_readback and not observed:
+                anchor=args[2]
+                self.assertTrue(anchor["pinned"])
+                self.assertTrue(anchor["pixels"])
+                self.assertFalse(kwargs.get("allow_pin",True))
+                observed.append(1)
+                anchor["sent_status"]="history_or_original_nodes"
+                return None
+            return identity(*args,**kwargs)
         # All browser traffic is fixture data; no actual Gemini request.
-        with patch.dict(os.environ,{g.STOP_FILE_ENV:str(h/'stop')} if interactive else {},clear=False), \
+        with patch.object(g,'_timeout_sent_identity',side_effect=readback), patch.dict(os.environ,{g.STOP_FILE_ENV:str(h/'stop')} if interactive else {},clear=False), \
              patch.object(g,'wait_for_continue',side_effect=owner) as wait, \
              patch.object(g,'check_usage'), redirect_stdout(log):
             if not interactive:
@@ -91,6 +105,12 @@ class TimeoutReview(unittest.TestCase):
 
     def test_late_exact_image(self):self.exercise('late')
     def test_late_exact_image_without_response_at_timeout(self):self.exercise('late',no_response=True)
+    def test_late_exact_image_after_initial_history_unavailable(self):
+        self.exercise('late',delayed_readback=True)
+    def test_replaced_p3_after_initial_history_unavailable_is_not_adopted(self):
+        self.exercise('replaced_p3',delayed_readback=True)
+    def test_refusal_after_initial_history_unavailable_is_not_adopted(self):
+        self.exercise('refusal',delayed_readback=True)
     def test_no_image_stays_held(self):self.exercise('no_image')
     def test_changed_prior_stays_held(self):self.exercise('edited_prior')
     def test_changed_source_stays_held(self):self.exercise('changed_source')

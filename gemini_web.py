@@ -759,10 +759,10 @@ def _text_only_source_pixels(page):
     return saved_result.pixels(source.first)
 
 
-def _automatic_text_only_review(page, turn, text, prior_history, old, *, timeout_anchor=None):
+def _automatic_text_only_review(page, turn, text, prior_history, old, *, timeout_anchor, timed_out=False):
     """Observe only the original, already sent P3. Never click or submit."""
     stage = "Tạo ảnh"
-    timeout_review = timeout_anchor is not None
+    timeout_review = timed_out
     reason = "Gemini hết thời gian chờ ảnh" if timeout_review else "Gemini chỉ trả văn bản"
     folder = _log_refusal_response(stage, text, reason, observe_existing=True)
     try:
@@ -780,12 +780,20 @@ def _automatic_text_only_review(page, turn, text, prior_history, old, *, timeout
     candidate_uri = None
     eligible = False
     review_status = "document_unavailable"
+    viewport_attempted = False
 
     def checked_guard():
         try:
             guard(page, stage)
         except QuotaExhausted as exc:
             # The review must never cause an account fallback/replay.
+            raise Paused("Tạo ảnh • Gemini đã hết lượt; kết thúc kiểm tra, không chuyển tài khoản") from exc
+
+    def sent_identity(*, allow_render=False):
+        try:
+            return _timeout_sent_identity(page, prior_history, timeout_anchor,
+                                          allow_pin=False, allow_render=allow_render)
+        except QuotaExhausted as exc:
             raise Paused("Tạo ảnh • Gemini đã hết lượt; kết thúc kiểm tra, không chuyển tài khoản") from exc
 
     def current_history():
@@ -799,7 +807,7 @@ def _automatic_text_only_review(page, turn, text, prior_history, old, *, timeout
                 or _local_source_fingerprint(source_path) != fingerprint):
             return None
         try:
-            h = _history(page)
+            h = _review_history(page, timeout_anchor, allow_render=True)
         except QuotaExhausted as exc:
             raise Paused("Tạo ảnh • Gemini đã hết lượt; kết thúc kiểm tra, không chuyển tài khoản") from exc
         if (not h or not prior_history or len(h[1]) != 3 or len(h[2]) != 3
@@ -815,24 +823,19 @@ def _automatic_text_only_review(page, turn, text, prior_history, old, *, timeout
     try:
         try:
             document = page.evaluate_handle("() => document")
-            if timeout_review:
-                checked_guard()
-                initial_queries = _timeout_sent_identity(page, prior_history, timeout_anchor)
-                original_pixels = timeout_anchor.get("pixels")
-                eligible = bool(initial_queries and original_pixels and document.evaluate("d=>d===document"))
-                review_status = timeout_anchor.get("sent_status", "missing_original_anchor")
-                if not eligible and review_status == "verified":
-                    review_status = "document_changed"
-            else:
-                review_status = "history_or_source_binding"
-                before = current_history()
-                if before and document.evaluate("d=>d===document"):
-                    initial_queries = tuple(before[1])
-                    review_status = "source_pixels_unavailable"
-                    original_pixels = _text_only_source_pixels(page)
-                    review_status = "source_or_history_changed" if original_pixels else review_status
-                    eligible = bool(original_pixels and current_history() == before
-                                    and document.evaluate("d=>d===document"))
+            checked_guard()
+            # The original P3 node was pinned before any manual intervention.
+            # Never mint a new source baseline after dispatch.
+            original_pixels = timeout_anchor.get("pixels")
+            eligible = bool(timeout_anchor.get("pinned") and original_pixels
+                            and document.evaluate("d=>d===document"))
+            if eligible:
+                initial_queries = sent_identity()
+            review_status = timeout_anchor.get("sent_status", "missing_original_anchor")
+            if eligible and not initial_queries:
+                review_status = "history_pending_readback"
+            elif not eligible and review_status == "verified":
+                review_status = "document_changed"
         except (Error, OSError, ValueError, AttributeError, TypeError, KeyError):
             eligible = False
         while True:
@@ -845,8 +848,8 @@ def _automatic_text_only_review(page, turn, text, prior_history, old, *, timeout
                    "Gemini • Tạo ảnh • Chỉ nhận văn bản, chưa có ảnh. Giữ nguyên chat. ") +
                   "Tiếp tục chỉ kiểm tra ảnh đã xuất hiện; không gửi thêm lệnh. Bấm Dừng để kết thúc.",
                   flush=True)
-            if not eligible:
-                category = timeout_anchor.get("capture_status", "not_captured") if timeout_review else "text_only"
+            if not eligible or not initial_queries:
+                category = timeout_anchor.get("capture_status", "not_captured")
                 print("Gemini | Kiểm tra ảnh: chưa đủ bằng chứng nguồn ban đầu.", flush=True)
                 print("Gemini | review evidence: " + category + "/" + review_status, flush=True)
             try:
@@ -858,10 +861,20 @@ def _automatic_text_only_review(page, turn, text, prior_history, old, *, timeout
             if not eligible:
                 continue
             try:
+                if not initial_queries:
+                    if (viewport_attempted or page.locator(BUSY).count()
+                            or len(set(candidates(latest_responses(page)))) != 1):
+                        continue
+                    viewport_attempted = True
+                    initial_queries = sent_identity(allow_render=True)
+                    if not initial_queries:
+                        print("Gemini | review evidence: verified/" +
+                              timeout_anchor.get("sent_status", "history_or_original_nodes"), flush=True)
+                        continue
                 current = current_history()
                 if (not current or not document.evaluate("d=>d===document")
                         or _text_only_source_pixels(page) != original_pixels
-                        or (timeout_review and _timeout_sent_identity(page, prior_history, timeout_anchor) != initial_queries)):
+                        or sent_identity(allow_render=True) != initial_queries):
                     continue
                 urls = _result_candidates(page)
                 if len(urls) != 1 or urls[0] in old:
@@ -881,7 +894,7 @@ def _automatic_text_only_review(page, turn, text, prior_history, old, *, timeout
                 # selects exclusive publication of both RAW and final PNG.
                 previous_direct = getattr(page, "_direct_result", None)
                 page._direct_result = (chat, src)
-                download_proof = _capture_download_proof(page, src)
+                download_proof = _capture_download_proof(page, src, allow_initial_viewport=True)
                 if not download_proof:
                     page._direct_result = previous_direct
                     continue
@@ -890,7 +903,7 @@ def _automatic_text_only_review(page, turn, text, prior_history, old, *, timeout
                     if (_text_only_source_pixels(page) != original_pixels
                             or not document.evaluate("d=>d===document")
                             or current_history() != current or download_proof[0]() != src
-                            or (timeout_review and _timeout_sent_identity(page, prior_history, timeout_anchor) != initial_queries)):
+                            or sent_identity(allow_render=True) != initial_queries):
                         continue
                     page._text_review_download_proof = download_proof
                     accepted = True
@@ -905,6 +918,8 @@ def _automatic_text_only_review(page, turn, text, prior_history, old, *, timeout
                             pass
             except (Error, OSError, ValueError, AttributeError, TypeError, KeyError):
                 continue
+    except QuotaExhausted as exc:
+        raise Paused("Tạo ảnh • Gemini đã hết lượt; kết thúc kiểm tra, không chuyển tài khoản") from exc
     finally:
         if document is not None:
             try:
@@ -993,19 +1008,71 @@ def _timeout_capture_anchor(page, prior_history, anchor):
         anchor["pixels"] = None
 
 
-def _timeout_sent_identity(page, prior_history, anchor):
-    """Exact three sent queries, original four DOM nodes, optional late final response."""
-    anchor["sent_status"] = "missing_original_anchor"
+def _timeout_anchor_nodes(page, anchor, *, pin=False):
+    """Verify the original DOM, exact first four nodes and one sent P3 node."""
     try:
         h = anchor.get("handle")
-        if (not h or not anchor.get("pixels") or not prior_history):
+        if (not h or not anchor.get("pixels")
+                or page.url != anchor.get("chat") or page._book_chat != page.url
+                or page._book_source != anchor.get("source")
+                or getattr(page, "_book_source_path", None) != anchor.get("path")
+                or getattr(page, "_live_upload_fingerprint", None) != anchor.get("fingerprint")
+                or _local_source_fingerprint(anchor["path"]) != anchor["fingerprint"]):
+            return False
+        return bool(h.evaluate("""(s,pin) => {
+            if(!s || s.doc!==document || s.url!==location.href) return false;
+            const nodes=Array.from(document.querySelectorAll('user-query,model-response,section[data-test-id="user-query"],section[data-test-id="model-response"]'));
+            const q=n=>n.matches('user-query,section[data-test-id="user-query"]');
+            if(![5,6].includes(nodes.length) || nodes.some((n,i)=>q(n)!==(i%2===0))) return false;
+            if(!s.nodes.every((n,i)=>n===nodes[i]&&n.isConnected&&n.textContent===s.raw[i])) return false;
+            const imgs=nodes.slice(0,5).flatMap(n=>Array.from(n.querySelectorAll('img')));
+            if(imgs.length!==1 || imgs[0]!==s.img || (s.img.currentSrc||s.img.src)!==s.uri) return false;
+            if(!s.query && pin){s.query=nodes[4];s.queryRaw=nodes[4].textContent;}
+            return s.query===nodes[4] && s.queryRaw===nodes[4].textContent;
+        }""", pin))
+    except (Error, OSError, ValueError, AttributeError, TypeError, KeyError):
+        return False
+
+
+def _timeout_pin_sent_query(page, anchor):
+    """Capture the existing query node, never a source or later replacement."""
+    if not anchor.get("pinned") and _timeout_anchor_nodes(page, anchor, pin=True):
+        anchor["pinned"] = True
+    return bool(anchor.get("pinned") and _timeout_anchor_nodes(page, anchor))
+
+
+def _review_history(page, anchor, *, allow_render=False):
+    """Exact ordinary history, or an in-place viewport scan of pinned turns."""
+    diagnostic = {}
+    history = _history(page, diagnostic)
+    if history or not allow_render or not anchor or not anchor.get("pinned"):
+        return history
+    if (getattr(page, "_book_render_turns", False)
+            or not _timeout_anchor_nodes(page, anchor)
+            or not _render_source_turn(page, diagnostic, 3)):
+        return None
+    guard(page, "Tạo ảnh")
+    page._book_render_turns = True
+    try:
+        rendered = _history(page)
+        if (_timeout_anchor_nodes(page, anchor) and
+                _text_only_source_pixels(page) == anchor.get("pixels")):
+            return rendered
+        return None
+    finally:
+        page._book_render_turns = False
+
+
+def _timeout_sent_identity(page, prior_history, anchor, *, allow_pin=False, allow_render=False):
+    """Exact three sent queries, immutable source, optional late final response."""
+    anchor["sent_status"] = "missing_original_anchor"
+    try:
+        if not anchor.get("handle") or not anchor.get("pixels") or not prior_history:
             return None
         anchor["sent_status"] = "source_binding_changed"
-        if (page.url != anchor.get("chat") or page._book_chat != page.url
-                or page._book_source != anchor.get("source")
-                or getattr(page,"_book_source_path",None) != anchor.get("path")
-                or getattr(page,"_live_upload_fingerprint",None) != anchor.get("fingerprint")
-                or _local_source_fingerprint(anchor["path"]) != anchor["fingerprint"]):
+        pinned = (_timeout_pin_sent_query(page, anchor) if allow_pin
+                  else anchor.get("pinned") and _timeout_anchor_nodes(page, anchor))
+        if not pinned:
             return None
         anchor["sent_status"] = "source_pixels_unavailable"
         pixels = _text_only_source_pixels(page)
@@ -1013,20 +1080,6 @@ def _timeout_sent_identity(page, prior_history, anchor):
             if pixels:
                 anchor["sent_status"] = "source_pixels_differ"
             return None
-        # The fifth node must be the original exact P3 query; never adopt a
-        # replacement, extra turn, unrelated image, or new document on Continue.
-        def stable(pin=False):
-            return h.evaluate("""(s,pin) => {
-                if(!s || s.doc!==document || s.url!==location.href) return false;
-                const nodes=Array.from(document.querySelectorAll('user-query,model-response,section[data-test-id="user-query"],section[data-test-id="model-response"]'));
-                const q=n=>n.matches('user-query,section[data-test-id="user-query"]');
-                if(![5,6].includes(nodes.length) || nodes.some((n,i)=>q(n)!==(i%2===0))) return false;
-                if(!s.nodes.every((n,i)=>n===nodes[i]&&n.isConnected&&n.textContent===s.raw[i])) return false;
-                const imgs=nodes.slice(0,5).flatMap(n=>Array.from(n.querySelectorAll('img')));
-                if(imgs.length!==1 || imgs[0]!==s.img || (s.img.currentSrc||s.img.src)!==s.uri) return false;
-                if(!s.query && pin){s.query=nodes[4];s.queryRaw=nodes[4].textContent;}
-                return s.query===nodes[4] && s.queryRaw===nodes[4].textContent;
-            }""", pin)
         users=page.locator(QUERY)
         turns=page.locator(TURN)
         anchor["sent_status"] = "turn_count"
@@ -1035,16 +1088,20 @@ def _timeout_sent_identity(page, prior_history, anchor):
         anchor["sent_status"] = "history_or_original_nodes"
         identity=_query_identity(users, page=page)
         answers=turns.all_inner_texts()
+        if allow_render and turns.count()==3:
+            # Only the existing exact history scanner may resolve a transient
+            # offscreen prompt. It checks all six nodes and image URIs during scan.
+            rendered = _review_history(page, anchor, allow_render=True)
+            if rendered:
+                identity, answers = rendered[:2], rendered[2]
         if (not identity or identity[0]!=prior_history[0] or len(identity[1])!=3
                 or identity[1][:2]!=prior_history[1] or answers[:2]!=prior_history[2]
                 or not _exact_step_prompt(identity[1][2],2)
                 or (len(answers)==3 and (REFUSAL.search(answers[2]) or _TEXT_ONLY_RESTRICTION.search(answers[2])))
-                or not stable(pin=True)):
+                or not _timeout_anchor_nodes(page, anchor)):
             return None
-        if stable():
-            anchor["sent_status"] = "verified"
-            return tuple(identity[1])
-        return None
+        anchor["sent_status"] = "verified"
+        return tuple(identity[1])
     except (Error, OSError, ValueError, AttributeError, TypeError, KeyError):
         return None
 
@@ -2208,8 +2265,9 @@ def _submit(page, prompt, stage, *, image=False, attached=False, timeout=900, st
                 if disposition == "observe":
                     return _observe_existing(page, stage, step, timeout, stable)
                 guard(page, stage)
+                prior_history = _history(page)
                 if (page.url != page._book_chat or users.count() != u or turns.count() != n
-                        or not _history(page)):
+                        or not prior_history):
                     raise Paused(f"{stage}: prior receipt changed after review")
     if u != n or page.locator(BUSY).count():
         raise Paused(f"{stage} • lượt trước chưa kết thúc")
@@ -2413,6 +2471,9 @@ def _submit(page, prompt, stage, *, image=False, attached=False, timeout=900, st
             page._book_chat = chat.geturl()
         now = time.monotonic()
         user_count = users.count()
+        if (image and bound and user_count == u + 1 and timeout_anchor.get("pixels")
+                and not timeout_anchor.get("pinned")):
+            _timeout_pin_sent_query(page, timeout_anchor)
         if image and bound and user_count == u + 1:
             src = _direct_image(page, old)
             if src:
@@ -2488,7 +2549,7 @@ def _submit(page, prompt, stage, *, image=False, attached=False, timeout=900, st
                     raise Paused(f"{stage} • Gemini yêu cầu chờ, chưa xác nhận hết hạn mức")
                 if image and _TEXT_ONLY.search(text):
                     if _automatic_text_only_eligible(page, image, bound, stage, prompt, text):
-                        return _automatic_text_only_review(page, turn, text, prior_history, old)
+                        return _automatic_text_only_review(page, turn, text, prior_history, old, timeout_anchor=timeout_anchor)
                     if (bound and page._book_chat and _interactive(page)
                             and not REFUSAL.search(text) and _history(page)):
                         if not checked_usage:
@@ -2524,7 +2585,7 @@ def _submit(page, prompt, stage, *, image=False, attached=False, timeout=900, st
                     continue
                 if image and re.search(r"^(?:tôi|mình) chỉ được thiết kế để xử lý và tạo (?:ra )?văn bản\b", text, re.I):
                     if _automatic_text_only_eligible(page, image, bound, stage, prompt, text):
-                        return _automatic_text_only_review(page, turn, text, prior_history, old)
+                        return _automatic_text_only_review(page, turn, text, prior_history, old, timeout_anchor=timeout_anchor)
                     _pause_for_refusal(page, turn, stage, text, "Gemini chỉ trả văn bản")
                 if REFUSAL.search(text):
                     _pause_for_refusal(page, turn, stage, text, "Gemini từ chối yêu cầu")
@@ -2542,7 +2603,7 @@ def _submit(page, prompt, stage, *, image=False, attached=False, timeout=900, st
             # Keep the original browser open even if the receipt is incomplete.
             # Only a verified pre-dispatch anchor and exact sent P3 permit adoption.
             return _automatic_text_only_review(page, latest_responses(page), "",
-                                               prior_history, old, timeout_anchor=timeout_anchor)
+                                               prior_history, old, timeout_anchor=timeout_anchor, timed_out=True)
         raise Paused(f"{stage} • hết thời gian chờ ảnh trong phản hồi mới nhất, không gửi lại")
     raise Paused(f"{stage} • chưa xác nhận được kết quả, đã dừng để tránh gửi trùng")
 
@@ -2991,7 +3052,7 @@ def _download_history_diagnostic(target, phase, observation):
         target[phase+"_viewport_verified"] = True
 
 
-def _capture_download_proof(page, src, diagnostic=None):
+def _capture_download_proof(page, src, diagnostic=None, *, allow_initial_viewport=False):
     """One pre-hover in-memory proof; never mint a new baseline after ambiguity."""
     import saved_result
     import sys
@@ -3038,8 +3099,9 @@ def _capture_download_proof(page, src, diagnostic=None):
         dimensions = _result_dimensions(page, src)
         observation = {}
         try:
-            evidence, identity, media = saved_result.observe(
-                provider, page, chat, None, None, diagnostic=observation)
+            evidence, identity, media = _download_observation(
+                provider, page, chat, observation, render_viewport=allow_initial_viewport,
+                viewport_binding=viewport_binding)
         finally:
             diagnostic["capture"] = observation.get("phase", "observation")
             _download_history_diagnostic(diagnostic, "capture", observation)
@@ -3049,6 +3111,7 @@ def _capture_download_proof(page, src, diagnostic=None):
 
         def recheck(*, allow_viewport_recheck=False):
             guard(page, "Tải ảnh")
+            render_known = allow_viewport_recheck or allow_initial_viewport
             diagnostic["recheck"] = "source_or_document_binding"
             try:
                 if (page.url != chat or page._book_chat != chat or page._book_source != source
@@ -3063,7 +3126,7 @@ def _capture_download_proof(page, src, diagnostic=None):
                 observation = {}
                 try:
                     observed, current_identity, current_media = _download_observation(
-                        provider, page, chat, observation, render_viewport=allow_viewport_recheck,
+                        provider, page, chat, observation, render_viewport=render_known,
                         viewport_binding=viewport_binding)
                 finally:
                     diagnostic["recheck"] = observation.get("phase", "observation")
@@ -3428,6 +3491,10 @@ def download(page, destination, src, normalize, validate):
             # The worker may still need to publish its fixed-canvas canonical
             # PNG from this raw result. It must preserve any competing file.
             page._download_recovered = recovered
+    except QuotaExhausted as exc:
+        if recovered:
+            raise Paused("Tải ảnh • Gemini đã hết lượt; kết thúc kiểm tra, không chuyển tài khoản") from exc
+        raise
     except (Error, OSError, ValueError) as exc:
         if interactive and isinstance(exc, TimeoutError) and phase in (
                 "bấm nút tải", "chờ Chrome bắt đầu tải"):
