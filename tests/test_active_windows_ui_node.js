@@ -19,6 +19,8 @@ run(`
 state={language:"vi",localization:{vi:{
   book_tab:"Sách {number}",windows_app:"Ứng dụng chính",windows_needs_attention:"Cần kiểm tra",
   windows_minimized:"Thu nhỏ",windows_focused:"Đã mở",windows_stale:"Đã thay đổi",
+  windows_restored_unverified:"Đã khôi phục, chưa xác nhận nhận bàn phím",
+  windows_visible_unverified:"Đang mở, chưa xác nhận nhận bàn phím",
   windows_none:"Không có Chromium",windows_unsupported:"Không hỗ trợ"
 }}};
 const calls=[];
@@ -43,6 +45,12 @@ bind();
  await list().children[1].listeners.click();
  assert.equal(nodes.get("#windows-status").textContent,"Đã mở");
  assert.deepEqual(JSON.parse(run("JSON.stringify(calls)")),[["list"],["focus","browser"]]);
+ run('nextResult="visible_unverified"');
+ await list().children[1].listeners.click();
+ assert.equal(nodes.get("#windows-status").textContent,"Đang mở, chưa xác nhận nhận bàn phím");
+ run('nextResult="restored_unverified"');
+ await list().children[1].listeners.click();
+ assert.equal(nodes.get("#windows-status").textContent,"Đã khôi phục, chưa xác nhận nhận bàn phím");
  run('nextResult="stale"');
  await list().children[0].listeners.click();
  assert.equal(nodes.get("#windows-status").textContent,"Đã thay đổi");
