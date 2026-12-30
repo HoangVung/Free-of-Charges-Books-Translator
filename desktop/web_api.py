@@ -117,7 +117,8 @@ def _display_log(text: str) -> str:
                       "source_pixels_differ": "pixel nguồn khác", "turn_count": "số lượt chưa khớp",
                       "history_or_original_nodes": "lịch sử/nút gốc chưa khớp", "history_or_source_binding": "lịch sử hoặc nguồn",
                       "source_or_history_changed": "nguồn/lịch sử thay đổi", "document_unavailable": "chưa đọc được chat",
-                      "document_changed": "chat đã thay đổi"}
+                      "document_changed": "chat đã thay đổi",
+                      "history_pending_readback": "đã giữ lượt gửi gốc; chờ đọc lại lịch sử"}
             if len(category) == 2:
                 reason = labels.get(category[0]) or labels.get(category[1])
                 if reason:

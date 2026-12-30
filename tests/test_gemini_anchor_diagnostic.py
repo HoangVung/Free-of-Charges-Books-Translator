@@ -77,6 +77,38 @@ class Anchor(unittest.TestCase):
         self.assertEqual(self.anchor["sent_status"],"missing_original_anchor")
 
 
+    def test_guarded_viewport_scan_only_with_original_anchor(self):
+        # Exact original pinned DOM + source; transient history readback.
+        self.anchor.update(pinned=True,pixels="a"*64)
+        self.page._book_render_turns=False
+        diag=dict(reason="prompt_mismatch", prompt_index=1, query_count=3,
+                  response_count=3,prompt_dom_reason="semantic_prompt_or_outside_text_mismatch")
+        history=(self.page._book_source,["copy","translate","image"],["a","b","c"])
+        def read(page, details=None):
+            if details is not None:details.update(diag)
+            return history if page._book_render_turns else None
+        self.mocks[1].side_effect=read
+        with patch.object(g,"_timeout_anchor_nodes",return_value=True) as bound, \
+             patch.object(g,"_render_source_turn",return_value=True) as render, \
+             patch.object(g,"_text_only_source_pixels",return_value="a"*64):
+            self.assertEqual(g._review_history(self.page,self.anchor,allow_render=True),history)
+            render.assert_called_once_with(self.page,diag,3)
+            self.assertFalse(self.page._book_render_turns)
+            bound.side_effect=[True,False]
+            self.assertIsNone(g._review_history(self.page,self.anchor,allow_render=True))
+            self.assertFalse(self.page._book_render_turns)
+            render.reset_mock()
+            bound.side_effect=None;bound.return_value=False
+            self.assertIsNone(g._review_history(self.page,self.anchor,allow_render=True))
+            render.assert_not_called()
+
+    def test_no_new_viewport_source_evidence_without_pinned_query(self):
+        self.mocks[1].return_value=None
+        with patch.object(g,"_render_source_turn") as render:
+            self.assertIsNone(g._review_history(self.page,{},allow_render=True))
+            render.assert_not_called()
+
+
 class Presentation(unittest.TestCase):
     def test_pre_post_and_unknown_event_are_distinct(self):
         prefix="Gemini | live download diagnostic: "

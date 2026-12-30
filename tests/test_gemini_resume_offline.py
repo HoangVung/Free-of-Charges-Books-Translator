@@ -335,6 +335,76 @@ class Recovery(unittest.TestCase):
             self.verify_batch([P1,P2,P3])
         self.wait.assert_called_once()
 
+    def test_pinned_timeout_initial_readback_missing_then_manual_image_saves(self):
+        doc,observe=self._automatic_p3_review_fixture(response="")
+        original=g._timeout_sent_identity
+        calls=[]
+        def readback(page, prior, anchor, **kwargs):
+            calls.append(dict(kwargs))
+            self.assertTrue(anchor.get("pixels"))
+            self.assertTrue(anchor.get("pinned"))
+            self.assertFalse(kwargs.get("allow_pin", True))
+            if len(calls)==1:
+                anchor["sent_status"]="history_or_original_nodes"
+                return None
+            return original(page,prior,anchor,**kwargs)
+        def owner(_):
+            self.assertFalse(self.dest.exists())
+            self.assertEqual(self.chat.sent,[(FIRST,P1),(FIRST,P2),(FIRST,P3)])
+            self.chat.rows[-1].update(text="",images=["one"])
+        self.wait.side_effect=owner
+        with patch.object(g,'_text_only_source_pixels',return_value="source-pixels"), \
+             patch.object(g,'_timeout_sent_identity',side_effect=readback), \
+             patch('saved_result.observe',side_effect=observe):
+            self.verify_batch([P1,P2,P3])
+        self.wait.assert_called_once()
+        self.assertTrue(calls[1]["allow_render"])
+        self.assertEqual(self.chat.saved,['one','two'])
+
+    def test_pinned_timeout_never_creates_missing_original_query_after_continue(self):
+        doc,observe=self._automatic_p3_review_fixture(response="")
+        def owner(_):
+            self.assertEqual(self.chat.sent,[(FIRST,P1),(FIRST,P2),(FIRST,P3)])
+            if self.wait.call_count==1:
+                self.chat.rows[-1].update(text="",images=["one"])
+            else:
+                self.stop.touch()
+        self.wait.side_effect=owner
+        with patch.object(g,'_text_only_source_pixels',return_value="source-pixels"), \
+             patch.object(g,'_timeout_pin_sent_query',return_value=False), \
+             patch('saved_result.observe',side_effect=observe) as proof:
+            with self.assertRaises(WorkerStopRequested):
+                worker.main()
+            proof.assert_not_called()
+        self.assertEqual(self.chat.saved,[])
+        self.assertFalse(self.dest.exists())
+
+    def test_pinned_timeout_changed_original_source_during_late_readback(self):
+        doc,observe=self._automatic_p3_review_fixture(response="")
+        original=g._timeout_sent_identity
+        first=True
+        def readback(page, prior, anchor, **kwargs):
+            nonlocal first
+            if first:
+                first=False
+                return None
+            return original(page,prior,anchor,**kwargs)
+        def owner(_):
+            if self.wait.call_count==1:
+                self.chat.rows[-1].update(text="",images=["one"])
+                Path(self.chat._book_source_path).write_bytes(png((150,180)))
+            else:
+                self.stop.touch()
+        self.wait.side_effect=owner
+        with patch.object(g,'_text_only_source_pixels',return_value="source-pixels"), \
+             patch.object(g,'_timeout_sent_identity',side_effect=readback), \
+             patch('saved_result.observe',side_effect=observe) as proof:
+            with self.assertRaises(WorkerStopRequested):
+                worker.main()
+            proof.assert_not_called()
+        self.assertFalse(self.dest.exists())
+        self.assertEqual(self.chat.saved,[])
+
     def test_auto_text_only_holds_no_image_without_replay(self):
         self._auto_text_only_stays_held("no_image")
 
