@@ -127,6 +127,7 @@ class PreDownloadObservation(dict):
     def __init__(self, pending_result_binding):
         super().__init__()
         self.pending_result_binding = pending_result_binding
+        self.source_pixels = None
 
 
 def observe(g,page,url,email,manual,diagnostic=None):
@@ -148,6 +149,8 @@ def observe(g,page,url,email,manual,diagnostic=None):
     require(source.count()==1)
     mark("source_pixels")
     src_hash=pixels(source.first)
+    if isinstance(diagnostic, PreDownloadObservation):
+        diagnostic.source_pixels = src_hash
     mark("history")
     if manual:
         require(src_hash==manual)
