@@ -3028,6 +3028,71 @@ def _download_history_diagnostic(target, phase, observation):
         target[phase+"_viewport_verified"] = True
 
 
+def _preclick_history_category(observation):
+    """Fixed, non-content reason for an initial history proof failure."""
+    if observation.get("phase") != "history":
+        return observation.get("phase", "observation")
+    details = observation.get("history_detail") or {}
+    reason = details.get("reason")
+    if reason == "empty_or_text_only_prior_response":
+        return {"empty": "history_empty_prior_response", "text_only": "history_text_only_prior_response"}.get(
+            details.get("prior_response_kind"), "history")
+    return {"prompt_mismatch": "history_prompt_mismatch",
+            "response_count_or_dom_order": "history_turn_order_mismatch",
+            "not_exact_three_turns": "history_turn_order_mismatch",
+            "busy": "history_busy",
+            "source_identity_missing": "history_source_unverified",
+            "source_filename_mismatch": "history_source_unverified"}.get(reason, "history")
+
+
+def _preclick_reobserve_empty_history(provider, page, chat, src, observation, initial_binding):
+    """Only render an exact, already-present prior response before the first hover.
+
+    Pin both source and unique result pixels BEFORE scrolling. This is not
+    proof by itself and never licenses a click. The ordinary complete history
+    observation must then independently verify all turns and the same pixels.
+    """
+    import saved_result
+    details = observation.get("history_detail") or {}
+    source_hash = getattr(observation, "source_pixels", None)
+    if (observation.get("phase") != "history" or not _offscreen_empty_prior_response(details)
+            or not isinstance(source_hash, str) or not re.fullmatch(r"[a-f0-9]{64}", source_hash)
+            or getattr(page, "_book_render_turns", False) or not initial_binding()):
+        raise ValueError("initial history not eligible for viewport re-observation")
+    guard(page, "Tải ảnh")
+    source = page.locator(QUERY).first.locator("img:visible")
+    if source.count() != 1 or saved_result.pixels(source.first) != source_hash:
+        observation["phase"] = "source_pixels_differ"
+        raise ValueError("initial source pixels changed")
+    if _result_candidates(page) != [src]:
+        observation["phase"] = "result_pixels_identity_changed"
+        raise ValueError("initial result not unique")
+    images = latest_responses(page).locator("img:visible")
+    matches = [im for im in images.all() if im.evaluate('im=>im.currentSrc||im.src') == src]
+    if len(matches) != 1:
+        observation["phase"] = "result_pixels_identity_changed"
+        raise ValueError("initial result not unique")
+    result_hash = saved_result.pixels(matches[0])
+    if result_hash == source_hash or not initial_binding():
+        observation["phase"] = "result_pixels_identity_changed"
+        raise ValueError("initial result or document changed")
+    if not _render_empty_prior_response(page, details):
+        raise ValueError("prior response not rendered")
+    check_stop_requested()
+    guard(page, "Tải ảnh")
+    if not initial_binding():
+        observation["phase"] = "source_or_document_binding"
+        raise ValueError("original document changed during viewport re-observation")
+    observation.clear()
+    observed, identity, media = saved_result.observe(provider, page, chat, None, None, diagnostic=observation)
+    if (observed.get("source") != source_hash or observed.get("result") != result_hash
+            or media != src or not initial_binding()):
+        observation["phase"] = "result_pixels_identity_changed"
+        raise ValueError("original source/result changed during viewport re-observation")
+    observation["viewport_recheck_verified"] = True
+    return observed, identity, media
+
+
 def _capture_download_proof(page, src, diagnostic=None):
     """One pre-hover in-memory proof; never mint a new baseline after ambiguity."""
     import saved_result
@@ -3072,13 +3137,51 @@ def _capture_download_proof(page, src, diagnostic=None):
                 }""")
             except (Error, AttributeError, TypeError):
                 return False
+        def initial_binding():
+            return (viewport_binding() and page.url == chat and page._book_chat == chat
+                    and page._book_source == source
+                    and getattr(page, "_book_source_path", None) == path
+                    and getattr(page, "_live_upload_fingerprint", None) == fingerprint
+                    and getattr(page, "_direct_result", None) == direct
+                    and getattr(page, "_book_manual_source_attestation", None) == attestation
+                    and _local_source_fingerprint(path) == fingerprint)
         dimensions = _result_dimensions(page, src)
-        observation = {}
+        pending_binding = {}
+        observation = saved_result.PreDownloadObservation(pending_binding)
         try:
-            evidence, identity, media = saved_result.observe(
-                provider, page, chat, None, None, diagnostic=observation)
+            try:
+                evidence, identity, media = saved_result.observe(
+                    provider, page, chat, None, None, diagnostic=observation)
+            except saved_result.PixelProofUnavailable as exc:
+                # Only the first exact candidate's ordinary incomplete decode
+                # may be re-observed, BEFORE hover/menu/any identity ambiguity.
+                # No retry for tainted canvas, changed node, or generic error.
+                if (exc.category != "pending_decode" or
+                        observation.get("phase") != "result_pixels_pending" or
+                        not pending_binding or not viewport_binding()):
+                    raise
+                sleep(.25)
+                check_stop_requested()
+                guard(page, "Tải ảnh")
+                if not initial_binding():
+                    observation["phase"] = "result_pixels_identity_changed"
+                    raise ValueError("original result changed before decode")
+                observation = saved_result.PreDownloadObservation(pending_binding)
+                evidence, identity, media = saved_result.observe(
+                    provider, page, chat, None, None, diagnostic=observation)
+                if not initial_binding():
+                    observation["phase"] = "result_pixels_identity_changed"
+                    raise ValueError("original result changed during decode")
+            except ValueError:
+                # No viewport retry for refusal, text-only, ambiguous history,
+                # missing source proof, or after any hover/menu interaction.
+                if observation.get("phase") != "history" or not _offscreen_empty_prior_response(
+                        observation.get("history_detail") or {}):
+                    raise
+                evidence, identity, media = _preclick_reobserve_empty_history(
+                    provider, page, chat, src, observation, initial_binding)
         finally:
-            diagnostic["capture"] = observation.get("phase", "observation")
+            diagnostic["capture"] = _preclick_history_category(observation)
             _download_history_diagnostic(diagnostic, "capture", observation)
         if (media != src or not document.evaluate("d=>d.doc===document")
                 or (dimensions is not None and _result_dimensions(page, src) != dimensions)):

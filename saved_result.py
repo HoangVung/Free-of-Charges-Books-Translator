@@ -91,24 +91,48 @@ class CanvasUnreadable(ValueError):
     """The browser explicitly denied canvas readback. Never a pixel proof."""
 
 
+class PixelProofUnavailable(ValueError):
+    """Bounded image-read failure category, never a pixel proof."""
+    def __init__(self, category):
+        self.category = category
+
+
 def pixels(image):
     # No remote fetch. Fail closed for tainted canvases or undecoded images.
     value = image.evaluate("""async im=>{
-      if(!im.complete || !im.naturalWidth || im.naturalWidth*im.naturalHeight>24000000) return '';
+      if(!im.isConnected) return 'identity_changed';
+      if(!im.complete) return 'pending_decode';
+      if(!im.naturalWidth || !im.naturalHeight ||
+         im.naturalWidth*im.naturalHeight>24000000) return 'invalid_shape';
+      const uri=im.currentSrc||im.src; const width=im.naturalWidth, height=im.naturalHeight;
       const c=document.createElement('canvas'); c.width=im.naturalWidth;c.height=im.naturalHeight;
       const ctx=c.getContext('2d');ctx.drawImage(im,0,0);
       let bytes;
       try { bytes=ctx.getImageData(0,0,c.width,c.height).data; }
       catch (e) { if (e.name==="SecurityError") return "tainted"; throw e; }
       const hash=await crypto.subtle.digest('SHA-256',bytes);
+      if(!im.isConnected || (im.currentSrc||im.src)!==uri ||
+         im.naturalWidth!==width || im.naturalHeight!==height) return 'identity_changed';
       return Array.from(new Uint8Array(hash),x=>x.toString(16).padStart(2,'0')).join('');
     }""")
     if value == 'tainted':
         raise CanvasUnreadable()
+    if value in ('pending_decode', 'invalid_shape', 'identity_changed'):
+        raise PixelProofUnavailable(value)
     require(re.fullmatch('[a-f0-9]{64}',value))
     return value
 
+class PreDownloadObservation(dict):
+    """Diagnostic mapping with an ephemeral non-mapping binding for the initial read."""
+    def __init__(self, pending_result_binding):
+        super().__init__()
+        self.pending_result_binding = pending_result_binding
+        self.source_pixels = None
+
+
 def observe(g,page,url,email,manual,diagnostic=None):
+    pending_result_binding = (diagnostic.pending_result_binding
+                              if isinstance(diagnostic, PreDownloadObservation) else None)
     def mark(phase):
         if diagnostic is not None:
             diagnostic["phase"] = phase
@@ -125,6 +149,8 @@ def observe(g,page,url,email,manual,diagnostic=None):
     require(source.count()==1)
     mark("source_pixels")
     src_hash=pixels(source.first)
+    if isinstance(diagnostic, PreDownloadObservation):
+        diagnostic.source_pixels = src_hash
     mark("history")
     if manual:
         require(src_hash==manual)
@@ -152,7 +178,27 @@ def observe(g,page,url,email,manual,diagnostic=None):
     matches=[im for im in images.all() if im.evaluate('im=>im.currentSrc||im.src')==urls[0]]
     require(len(matches)==1)
     mark("result_pixels")
-    result=pixels(matches[0])
+    # Keep this binding only in the caller's temporary memory. It is not a
+    # receipt and must never be logged or persisted. It pins source pixels,
+    # all prior turns, and the exact original result during a pre-hover wait.
+    binding = (src_hash, digest(json.dumps(history).encode()), urls[0])
+    if pending_result_binding:
+        require(pending_result_binding.get("binding") == binding)
+    try:
+        result=pixels(matches[0])
+    except CanvasUnreadable:
+        mark("result_pixels_tainted")
+        raise
+    except PixelProofUnavailable as exc:
+        mark({"pending_decode": "result_pixels_pending", "invalid_shape": "result_pixels_shape",
+              "identity_changed": "result_pixels_identity_changed"}.get(exc.category, "result_pixels"))
+        if exc.category == "pending_decode" and pending_result_binding is not None:
+            pending_result_binding.setdefault("binding", binding)
+        raise
+    except Exception:
+        # Log only the fixed category, never exception text/URI/content.
+        mark("result_pixels_read_failed")
+        raise
     mark("pixel_or_history_mismatch")
     require(result!=src_hash and page.url==url and observed_history()==history)
     if email is not None:
