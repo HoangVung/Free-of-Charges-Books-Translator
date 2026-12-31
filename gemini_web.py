@@ -3073,10 +3073,38 @@ def _capture_download_proof(page, src, diagnostic=None):
             except (Error, AttributeError, TypeError):
                 return False
         dimensions = _result_dimensions(page, src)
-        observation = {}
+        pending_binding = {}
+        observation = saved_result.PreDownloadObservation(pending_binding)
         try:
-            evidence, identity, media = saved_result.observe(
-                provider, page, chat, None, None, diagnostic=observation)
+            try:
+                evidence, identity, media = saved_result.observe(
+                    provider, page, chat, None, None, diagnostic=observation)
+            except saved_result.PixelProofUnavailable as exc:
+                # Only the first exact candidate's ordinary incomplete decode
+                # may be re-observed, BEFORE hover/menu/any identity ambiguity.
+                # No retry for tainted canvas, changed node, or generic error.
+                if (exc.category != "pending_decode" or
+                        observation.get("phase") != "result_pixels_pending" or
+                        not pending_binding or not viewport_binding()):
+                    raise
+                sleep(.25)
+                check_stop_requested()
+                guard(page, "Tải ảnh")
+                if (not viewport_binding() or page.url != chat or page._book_chat != chat
+                        or page._book_source != source
+                        or getattr(page, "_book_source_path", None) != path
+                        or getattr(page, "_live_upload_fingerprint", None) != fingerprint
+                        or getattr(page, "_direct_result", None) != direct
+                        or getattr(page, "_book_manual_source_attestation", None) != attestation
+                        or _local_source_fingerprint(path) != fingerprint):
+                    observation["phase"] = "result_pixels_identity_changed"
+                    raise ValueError("original result changed before decode")
+                observation = saved_result.PreDownloadObservation(pending_binding)
+                evidence, identity, media = saved_result.observe(
+                    provider, page, chat, None, None, diagnostic=observation)
+                if not viewport_binding():
+                    observation["phase"] = "result_pixels_identity_changed"
+                    raise ValueError("original result changed during decode")
         finally:
             diagnostic["capture"] = observation.get("phase", "observation")
             _download_history_diagnostic(diagnostic, "capture", observation)
